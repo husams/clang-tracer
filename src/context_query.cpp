@@ -43,18 +43,11 @@ bool map_role(std::string_view role) noexcept {
   return role == "map" || role == "unordered_map";
 }
 
+// The C++ name of a field: a name that is not a protobuf identifier is carried as the JSON name.
 std::string_view cpp_field_name(const FD *field) noexcept {
   if (!field)
     return {};
-  const auto &options = field->options();
-  for (int i = 0; i < options.uninterpreted_option_size(); ++i) {
-    const auto &option = options.uninterpreted_option(i);
-    if (option.name_size() == 1 &&
-        option.name(0).name_part() == "tracer_cpp_field_name" &&
-        option.has_string_value())
-      return option.string_value();
-  }
-  return field->name();
+  return field->has_json_name() ? field->json_name() : field->name();
 }
 
 void append_path_component(std::string &path, std::string_view component) {

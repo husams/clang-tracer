@@ -224,6 +224,72 @@ std::string member_pointer_spelling(clang::ASTContext &ast, clang::QualType type
   return result;
 }
 
+// A `tracer::state<T>` or `tracer::shared_state<T>` base marks a state family; it holds no state.
+bool state_marker(clang::QualType type) {
+  if (const auto *s = spec(type)) {
+    const auto name = template_name(s);
+    return name == "tracer::state" || name == "tracer::shared_state";
+  }
+  return false;
+}
+
+// `Base` of `ns::Outer::Base<ns::T>`: the spelling without the scope that encloses it.
+std::string unscoped_spelling(const clang::CXXRecordDecl *record) {
+  auto text = record_spelling(record);
+  const auto head = text.substr(0, text.find('<'));
+  const auto scope = head.rfind("::");
+  return scope == std::string::npos ? text : text.substr(scope + 2);
+}
+
+// The subobjects of a record, which the schema and the codec both walk in the same order so
+// that their running field numbers agree. A non-virtual base is a subobject each time it
+// occurs. A virtual base is one shared subobject, taken the first time it is reached.
+// Bases come in declaration order, depth first, then the record's own fields.
+struct SubobjectWalk {
+  // The bases leading from the root to the subobject being walked.
+  std::vector<const clang::CXXRecordDecl *> path;
+
+  explicit SubobjectWalk(const clang::CXXRecordDecl *root) {
+    count(root);
+    virtual_bases.clear();
+  }
+
+  // False for a virtual base that was already taken.
+  bool take(const clang::CXXBaseSpecifier &base, const clang::CXXRecordDecl *record) {
+    return !base.isVirtual() || virtual_bases.insert(record).second;
+  }
+
+  // What names the fields of the subobject at `path` apart from those of the other subobjects
+  // of its record: the bases leading to it, `ns::Left::Base`. Empty when it is the only one.
+  std::string qualifier() const {
+    if (path.empty() || counts.at(path.back()) < 2)
+      return {};
+    auto result = record_spelling(path.front());
+    for (std::size_t i = 1; i < path.size(); ++i)
+      result += "::" + unscoped_spelling(path[i]);
+    return result;
+  }
+
+private:
+  std::unordered_set<const clang::CXXRecordDecl *> virtual_bases;
+  std::unordered_map<const clang::CXXRecordDecl *, std::size_t> counts;
+
+  void count(const clang::CXXRecordDecl *record) {
+    if (!record || !record->hasDefinition())
+      return;
+    record = record->getDefinition();
+    ++counts[record];
+    for (const auto &base : record->bases()) {
+      const auto *base_record = base.getType()->getAsCXXRecordDecl();
+      if (state_marker(base.getType()) || !base_record || !base_record->hasDefinition())
+        continue;
+      base_record = base_record->getDefinition();
+      if (take(base, base_record))
+        count(base_record);
+    }
+  }
+};
+
 struct Builder {
   clang::ASTContext &ast;
   SchemaLimits limits;
@@ -284,8 +350,8 @@ struct Builder {
   }
 
   void leave_out(CapturePlan &capture, const clang::CXXRecordDecl &owner,
-                 const clang::FieldDecl &field, SchemaMessage &out,
-                 std::uint32_t number, std::string reason) {
+                 const std::string &qualifier, const clang::FieldDecl &field,
+                 SchemaMessage &out, std::uint32_t number, std::string reason) {
     SchemaUnavailable item;
     item.name = field.getNameAsString();
     if (item.name.empty()) {
@@ -295,7 +361,7 @@ struct Builder {
                   : record->isUnion() ? "(anonymous union)"
                                       : "(anonymous struct)";
     }
-    item.owner = record_spelling(&owner);
+    item.owner = qualifier.empty() ? record_spelling(&owner) : qualifier;
     item.cpp_type = canonical(field.getType());
     item.number = number;
     item.reason = reason;
@@ -339,9 +405,13 @@ struct Builder {
   }
 
   // Names a captured member, leaving the prior ones as they were; false after an error.
-  bool append_field(const clang::CXXRecordDecl *r, SchemaMessage &out, SchemaField sf,
+  // A member of a base that the record holds more than once is named by its path.
+  bool append_field(const clang::CXXRecordDecl *r, const std::string &qualifier,
+                    SchemaMessage &out, SchemaField sf,
                     std::unordered_map<std::string, std::pair<std::size_t, std::string>> &owners) {
-    if (snapshot) {
+    if (!qualifier.empty())
+      sf.name = qualifier + "::" + sf.name;
+    if (snapshot && qualifier.empty()) {
       const auto owner = record_spelling(r);
       const auto [it, inserted] = owners.try_emplace(sf.name, out.fields.size(), owner);
       if (!inserted) {
@@ -416,17 +486,13 @@ struct Builder {
   }
 
   void collect_fields(const clang::CXXRecordDecl *r, SchemaMessage &out,
-                      unsigned depth, std::uint32_t &id,
-                      std::unordered_set<const clang::CXXRecordDecl *> &seen,
+                      unsigned depth, std::uint32_t &id, SubobjectWalk &walk,
                       std::unordered_map<std::string, std::pair<std::size_t, std::string>> &owners,
                       const clang::CXXRecordDecl *root) {
     if (!r || !r->hasDefinition() || !error.empty()) {
       return;
     }
     r = r->getDefinition();
-    if (!seen.insert(r).second) {
-      return;
-    }
     if (r->isUnion()) {
       error =
           "union state layout is unsupported: " + r->getQualifiedNameAsString();
@@ -434,11 +500,8 @@ struct Builder {
     }
     for (const auto &base : r->bases()) {
       auto bt = base.getType();
-      if (const auto *bs = spec(bt)) {
-        auto n = template_name(bs);
-        if (n == "tracer::state" || n == "tracer::shared_state") {
-          continue;
-        }
+      if (state_marker(bt)) {
+        continue;
       }
       auto *br = bt->getAsCXXRecordDecl();
       if (plan() && deferred.empty()) {
@@ -449,9 +512,15 @@ struct Builder {
           deferred = "non-public state base is unsupported by automatic codec generation";
       }
       if (br && br->hasDefinition()) {
-        collect_fields(br, out, depth, id, seen, owners, root);
+        br = br->getDefinition();
+        if (walk.take(base, br)) {
+          walk.path.push_back(br);
+          collect_fields(br, out, depth, id, walk, owners, root);
+          walk.path.pop_back();
+        }
       }
     }
+    const auto qualifier = walk.qualifier();
     unsigned anonymous_unions = 0;
     for (const auto *f : r->fields()) {
       if (selection && !selection->includes(root, *f))
@@ -484,12 +553,12 @@ struct Builder {
         }
       }
       if (!reason.empty()) {
-        leave_out(*capture, *r, *f, out, number, std::move(reason));
+        leave_out(*capture, *r, qualifier, *f, out, number, std::move(reason));
         continue;
       }
       if (capture)
         capture->described.insert(f);
-      if (!append_field(r, out, std::move(sf), owners))
+      if (!append_field(r, qualifier, out, std::move(sf), owners))
         return;
     }
   }
@@ -1031,9 +1100,9 @@ struct Builder {
                    "automatic codec";
     }
     std::uint32_t id = 1;
-    std::unordered_set<const clang::CXXRecordDecl *> seen;
+    SubobjectWalk walk(r);
     std::unordered_map<std::string, std::pair<std::size_t, std::string>> owners;
-    collect_fields(r, *result, depth, id, seen, owners, r);
+    collect_fields(r, *result, depth, id, walk, owners, r);
     if (error.empty() && !deferred.empty())
       error = std::move(deferred);
     deferred = std::move(outer_deferred);
@@ -1266,18 +1335,11 @@ struct DescriptorEmitter {
               [](unsigned char c) { return std::isalnum(c) || c == '_'; }) &&
           !std::isdigit(static_cast<unsigned char>(f.name.front()));
       x->set_name(snapshot || !simple ? "field_" + std::to_string(f.number) : f.name);
-      if (snapshot)
+      if (snapshot || !simple)
         x->set_json_name(f.name);
       x->set_number(f.number);
       x->set_label(f.repeated ? FD::LABEL_REPEATED : FD::LABEL_OPTIONAL);
       set_type(f, m.cpp_type + "." + f.name, x);
-      if (!snapshot && !simple) {
-        auto *opt = x->mutable_options()->add_uninterpreted_option();
-        auto *part = opt->add_name();
-        part->set_name_part("tracer_cpp_field_name");
-        part->set_is_extension(false);
-        opt->set_string_value(f.name);
-      }
       switch (f.kind) {
       case SchemaKind::optional:
         role(x, "optional");
@@ -1508,13 +1570,6 @@ render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* co
   std::unordered_set<const clang::CXXRecordDecl *> done, active;
   std::function<void(clang::QualType)> gather_type;
   std::function<void(const clang::CXXRecordDecl *)> gather_record;
-  auto is_marker = [](clang::QualType t) {
-    if (const auto *s = spec(t)) {
-      auto n = template_name(s);
-      return n == "tracer::state" || n == "tracer::shared_state";
-    }
-    return false;
-  };
   gather_type = [&](clang::QualType t) {
     if (snapshot) {
       if (const auto *array = t->getAsArrayTypeUnsafe()) {
@@ -1579,7 +1634,7 @@ render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* co
     active.insert(r);
     for (const auto &base : r->bases()) {
       auto bt = base.getType();
-      if (is_marker(bt)) {
+      if (state_marker(bt)) {
         continue;
       }
       auto *br = bt->getAsCXXRecordDecl();
@@ -1603,7 +1658,7 @@ render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* co
       if (snapshot && selection.record)
         for (const auto &base : owner->bases()) {
           const auto *record = base.getType()->getAsCXXRecordDecl();
-          if (!is_marker(base.getType()) && record && record->hasDefinition())
+          if (!state_marker(base.getType()) && record && record->hasDefinition())
             self(self, record->getDefinition());
         }
     };
@@ -1666,31 +1721,22 @@ render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* co
   for (const auto *record : records) {
     const auto type_name = record_spelling(record);
     std::ostringstream fields;
-    std::unordered_map<const clang::CXXRecordDecl *, bool> seen_bases;
+    SubobjectWalk walk(record);
     const auto emit_fields = [&](auto &&emit, const clang::CXXRecordDecl *r,
-                                 const std::string &object, bool virtual_base) -> void {
+                                 const std::string &object) -> void {
       r = r->getDefinition();
-      const auto [previous, inserted] = seen_bases.emplace(r, virtual_base);
-      if (!inserted) {
-        if (!virtual_base || !previous->second)
-          result.error = "repeated non-virtual snapshot base: " + record_spelling(r);
-        return;
-      }
       for (const auto &base : r->bases()) {
-        if (is_marker(base.getType()))
+        if (state_marker(base.getType()))
           continue;
-        const auto *br = base.getType()->getAsCXXRecordDecl();
+        const auto *br = base.getType()->getAsCXXRecordDecl()->getDefinition();
+        if (!walk.take(base, br))
+          continue;
         const auto base_name = record_spelling(br);
-        if (snapshot) {
-          // An otherwise valid derived-to-base reference conversion can
-          // ignore base access with the explicit cast syntax.
-          emit(emit, br, "((const ::" + base_name + "&)" + object + ")",
-               base.isVirtual());
-        } else {
-          fields << "  if (!Codec<::" << base_name
-                 << ">::write_fields(w, static_cast<const ::" << base_name
-                 << "&>(value), budget, field_number)) return false;\n";
-        }
+        // Snapshot access: an otherwise valid derived-to-base reference conversion can
+        // ignore base access with the explicit cast syntax.
+        emit(emit, br,
+             snapshot ? "((const ::" + base_name + "&)" + object + ")"
+                      : "static_cast<const ::" + base_name + "&>(" + object + ")");
       }
       for (const auto *field : r->fields()) {
         if (!selection.includes(record, *field))
@@ -1761,7 +1807,7 @@ render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* co
                << ", budget)) return false;\n";
       }
     };
-    emit_fields(emit_fields, record, "value", false);
+    emit_fields(emit_fields, record, "value");
     if (!result.error.empty())
       return result;
     source << "inline bool Codec<::" << type_name

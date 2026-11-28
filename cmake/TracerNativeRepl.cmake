@@ -989,6 +989,21 @@ function(tracer_add_native_repl)
           --require-gcc)
       set_tests_properties(native_repl_capture_abi_values_gcc PROPERTIES TIMEOUT 900
         SKIP_RETURN_CODE 77)
+      # Records that hold a base more than once (issue #179): one probed function, on the direct
+      # and the prepared route, in the project compiler and, in the second test, a GCC (skipped,
+      # exit 77, without one).
+      add_test(NAME native_repl_repeated_bases
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/repl_repeated_bases.py"
+          --repl $<TARGET_FILE:clang-tracer-repl> --server $<TARGET_FILE:clang-tracer-server>
+          --agent $<TARGET_FILE:clang_tracer_agent> --compiler "${CMAKE_CXX_COMPILER}")
+      set_tests_properties(native_repl_repeated_bases PROPERTIES TIMEOUT 600)
+      add_test(NAME native_repl_repeated_bases_gcc
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/repl_repeated_bases.py"
+          --repl $<TARGET_FILE:clang-tracer-repl> --server $<TARGET_FILE:clang-tracer-server>
+          --agent $<TARGET_FILE:clang_tracer_agent> --compiler "${_unnamed_receiver_gcc}"
+          --require-gcc)
+      set_tests_properties(native_repl_repeated_bases_gcc PROPERTIES TIMEOUT 600
+        SKIP_RETURN_CODE 77)
       # Narrow and unsigned 32-bit integers in DWARF-resolved signatures (issue #145), built by the
       # project compiler and, in the second test, rebuilt by the test with a GCC (skipped, exit 77,
       # without one).
