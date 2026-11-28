@@ -582,8 +582,35 @@ bool encode_present_value(BoundedProtoWriter &w, std::uint32_t field,
   return w.end_message() && ok;
 }
 
-// Field numbers match the std::any snapshot descriptor in context_schema.cpp.
+// The payload of a std::any, by the types it is tried as: the non-throwing pointer form of
+// std::any_cast. `kind` names the type that matched. An int, a bool and a std::string have a
+// field each; every other arithmetic type is widened to signed_value, unsigned_value or
+// float_value without loss. A payload of any other type is not copied: `kind` is "opaque"
+// and type_name is the name its type_info gives. Field numbers match the std::any snapshot
+// descriptor in context_schema.cpp.
 template <> struct Codec<std::any> {
+  template <class T>
+  static bool arithmetic(BoundedProtoWriter &w, const std::any &value, std::string_view kind,
+                         bool &ok) noexcept {
+    const auto *payload = std::any_cast<T>(&value);
+    if (!payload)
+      return false;
+    if (!w.label(1, kind) || !w.begin_message(std::is_floating_point_v<T> ? 8
+                                              : std::is_signed_v<T>       ? 6
+                                                                          : 7)) {
+      ok = false;
+      return true;
+    }
+    if constexpr (std::is_floating_point_v<T>)
+      ok = w.f64(1, static_cast<double>(*payload));
+    else if constexpr (std::is_signed_v<T>)
+      ok = w.s64(1, static_cast<std::int64_t>(*payload));
+    else
+      ok = w.u64(1, static_cast<std::uint64_t>(*payload));
+    ok = w.end_message() && ok;
+    return true;
+  }
+
   static bool write(BoundedProtoWriter &w, std::uint32_t field,
                     const std::any &value, EncodeBudget &budget) noexcept {
     if (!w.begin_message(field))
@@ -597,6 +624,19 @@ template <> struct Codec<std::any> {
         return w.string(1, "bool") && encode_present_value(w, 3, *flag, budget);
       if (const auto *text = std::any_cast<std::string>(&value))
         return w.string(1, "string") && encode_present_value(w, 4, *text, budget);
+      bool ok = true;
+      if (arithmetic<double>(w, value, "double", ok) || arithmetic<float>(w, value, "float", ok) ||
+          arithmetic<long>(w, value, "long", ok) ||
+          arithmetic<unsigned long>(w, value, "unsigned long", ok) ||
+          arithmetic<unsigned>(w, value, "unsigned int", ok) ||
+          arithmetic<long long>(w, value, "long long", ok) ||
+          arithmetic<unsigned long long>(w, value, "unsigned long long", ok) ||
+          arithmetic<short>(w, value, "short", ok) ||
+          arithmetic<unsigned short>(w, value, "unsigned short", ok) ||
+          arithmetic<char>(w, value, "char", ok) ||
+          arithmetic<signed char>(w, value, "signed char", ok) ||
+          arithmetic<unsigned char>(w, value, "unsigned char", ok))
+        return ok;
 #if defined(__cpp_rtti)
       return w.string(1, "opaque") &&
              encode_present_value(w, 5, std::string_view(value.type().name()), budget);
@@ -608,6 +648,112 @@ template <> struct Codec<std::any> {
     return w.end_message() && ok;
   }
 };
+
+// The parts of the standard value types that capture reads through their public interface
+// (issue #176). Generated code specializes Codec<T> for each such type it meets and calls
+// one of these: the type is complete where that code is compiled, so this header needs none
+// of <chrono>, <complex>, <bitset>, <atomic>, <functional>, <system_error>, <exception>,
+// <thread> or <filesystem>. Nothing here calls code of the target, takes a lock, allocates
+// or changes what it reads. Field numbers match describe_standard in context_schema.cpp.
+namespace standard_value {
+// The count in the representation of the duration, and the period as a fraction of a second.
+template <class Duration>
+bool duration(BoundedProtoWriter &w, std::uint32_t field, const Duration &value,
+              EncodeBudget &budget) noexcept {
+  if (!w.begin_message(field))
+    return false;
+  const auto count = value.count();
+  const bool ok = encode_value(w, 1, count, budget) &&
+                  w.s64(2, static_cast<std::int64_t>(Duration::period::num)) &&
+                  w.s64(3, static_cast<std::int64_t>(Duration::period::den));
+  return w.end_message() && ok;
+}
+// The clock names what the time is measured against: a steady-clock time is not a date.
+template <class TimePoint>
+bool time_point(BoundedProtoWriter &w, std::uint32_t field, const TimePoint &value,
+                std::string_view clock, EncodeBudget &budget) noexcept {
+  if (!w.begin_message(field))
+    return false;
+  const auto since_epoch = value.time_since_epoch();
+  const bool ok = w.label(1, clock) && encode_value(w, 2, since_epoch, budget);
+  return w.end_message() && ok;
+}
+template <class Complex>
+bool complex(BoundedProtoWriter &w, std::uint32_t field, const Complex &value,
+             EncodeBudget &budget) noexcept {
+  if (!w.begin_message(field))
+    return false;
+  const auto real = value.real(), imag = value.imag();
+  const bool ok = encode_value(w, 1, real, budget) && encode_value(w, 2, imag, budget);
+  return w.end_message() && ok;
+}
+// All the bits, where the object stores them: bit i is bit i % 8 of byte i / 8. Generated
+// code calls this only for a layout of unsigned words on a little-endian target, so the
+// bytes of the object are the bytes of the value and no copy of any size is made. A set of
+// at most 64 bits is also given as a number.
+inline bool bitset(BoundedProtoWriter &w, std::uint32_t field, const void *storage,
+                   unsigned long long bits) noexcept {
+  if (!w.begin_message(field))
+    return false;
+  const auto bytes = static_cast<std::size_t>((bits + 7) / 8);
+  bool ok = w.u64(1, bits) &&
+            w.string(2, std::string_view(static_cast<const char *>(storage), bytes));
+  if (ok && bits <= 64) {
+    std::uint64_t number = 0;
+    __builtin_memcpy(&number, storage, bytes);
+    ok = w.u64(3, number);
+  }
+  return w.end_message() && ok;
+}
+// The value one load of an atomic returned, as the type it holds.
+template <class T>
+bool loaded(BoundedProtoWriter &w, std::uint32_t field, const T &value,
+            EncodeBudget &budget) noexcept {
+  return Codec<T>::write(w, field, value, budget);
+}
+// A function wrapper is never called, and neither is its manager: only whether it holds a
+// target is read, so the type of the target is reported as unavailable.
+inline bool function(BoundedProtoWriter &w, std::uint32_t field, bool empty,
+                     std::string_view signature) noexcept {
+  if (!w.begin_message(field))
+    return false;
+  const bool ok = w.boolean(1, empty) && w.label(2, signature) &&
+                  w.label(3, empty ? std::string_view() : std::string_view("unavailable"));
+  return w.end_message() && ok;
+}
+// An error code or condition: its value and the identity of its category. The address is
+// the identity inside the target process; the name is given for the two categories of the
+// library and is "unknown" for any other, whose name() is a virtual function of the program.
+inline bool error(BoundedProtoWriter &w, std::uint32_t field, int value, const void *category,
+                  const void *generic_category, const void *system_category) noexcept {
+  if (!w.begin_message(field))
+    return false;
+  const std::string_view name = category == generic_category  ? "generic"
+                                : category == system_category ? "system"
+                                                              : "unknown";
+  const bool ok = w.s64(1, value) && w.label(2, name) &&
+                  w.u64(3, reinterpret_cast<std::uintptr_t>(category));
+  return w.end_message() && ok;
+}
+// Whether an exception is referred to. The exception is not rethrown, copied or read.
+inline bool exception(BoundedProtoWriter &w, std::uint32_t field, bool null) noexcept {
+  if (!w.begin_message(field))
+    return false;
+  const bool ok = w.boolean(1, null);
+  return w.end_message() && ok;
+}
+// A thread id has no public value but its equality: the object representation is kept, so
+// that two captures of one session compare, and whether it names a thread at all. It is
+// not the thread id of the operating system.
+inline bool thread_id(BoundedProtoWriter &w, std::uint32_t field, const void *storage,
+                      std::size_t size, bool is_thread) noexcept {
+  if (!w.begin_message(field))
+    return false;
+  const bool ok = w.string(1, std::string_view(static_cast<const char *>(storage), size)) &&
+                  w.boolean(2, is_thread);
+  return w.end_message() && ok;
+}
+} // namespace standard_value
 
 template <class T> struct Codec<std::optional<T>> {
   static bool write(BoundedProtoWriter &w, std::uint32_t field,

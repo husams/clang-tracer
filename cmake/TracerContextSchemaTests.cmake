@@ -33,6 +33,7 @@ add_custom_command(OUTPUT ${_context_schema_generated} ${_snapshot_recursive_gen
     tests/fixtures/snapshot_recursive.hpp
     tests/fixtures/shared_context_nested.cpp
     tests/fixtures/context_schema_catalog.cpp
+    tests/fixtures/context_schema_generic.cpp
     tests/fixtures/context_schema_history_v1.cpp
     tests/fixtures/context_schema_history_v2.cpp
     tests/fixtures/context_schema_query.cpp
