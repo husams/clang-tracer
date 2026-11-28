@@ -138,7 +138,7 @@ void emit_recursive_snapshots(const char *path) {
          "  const char *const *types;\n  std::size_t type_count;\n};\n";
   std::vector<clang::QualType> roots;
   for (const char *name :
-       {"TreeNode", "ListNode", "SharedNode", "Folder", "Hidden", "Grid", "Holder"}) {
+       {"TreeNode", "ListNode", "SharedNode", "Folder", "Hidden", "Grid", "Holder", "Vault"}) {
     Found finder;
     finder.wanted = std::string("recursive_fixture::") + name;
     finder.TraverseDecl(ast->getASTContext().getTranslationUnitDecl());

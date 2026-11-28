@@ -53,6 +53,61 @@ std::string canonical(clang::QualType t) {
   return t.getCanonicalType().getAsString();
 }
 
+// A bit-field of an enumeration that has neither a name nor a typedef name: no source can
+// spell its type.
+bool unnamed_enumeration(clang::QualType type) {
+  const auto *tag = type.getCanonicalType()->getAsTagDecl();
+  const auto *enumeration = llvm::dyn_cast_or_null<clang::EnumDecl>(tag);
+  return enumeration && !enumeration->getIdentifier() && !enumeration->getTypedefNameForAnonDecl();
+}
+
+bool names_inaccessible_tag(clang::QualType type);
+
+// Whether a tag cannot be named from namespace scope: it, or a class that encloses it, is a
+// private or protected member, or a template argument of one of them is such a tag.
+bool inaccessible_tag(const clang::TagDecl *tag) {
+  for (const clang::Decl *decl = tag; decl;) {
+    auto access = decl->getAccess();
+    if (const auto *special = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(decl)) {
+      access = special->getSpecializedTemplate()->getAccess();
+      for (const auto &argument : special->getTemplateArgs().asArray()) {
+        if (argument.getKind() == clang::TemplateArgument::Type &&
+            names_inaccessible_tag(argument.getAsType()))
+          return true;
+        if (argument.getKind() == clang::TemplateArgument::Pack)
+          for (const auto &element : argument.pack_elements())
+            if (element.getKind() == clang::TemplateArgument::Type &&
+                names_inaccessible_tag(element.getAsType()))
+              return true;
+      }
+    } else if (const auto *named = llvm::dyn_cast<clang::TagDecl>(decl);
+               named && !named->getIdentifier() && named->getTypedefNameForAnonDecl()) {
+      access = named->getTypedefNameForAnonDecl()->getAccess();
+    }
+    if (access == clang::AS_private || access == clang::AS_protected)
+      return true;
+    decl = llvm::dyn_cast<clang::CXXRecordDecl>(decl->getDeclContext());
+  }
+  return false;
+}
+
+// Whether spelling the type needs a tag that is not accessible.
+bool names_inaccessible_tag(clang::QualType type) {
+  type = type.getCanonicalType();
+  while (!type.isNull()) {
+    if (type->isPointerType() || type->isReferenceType())
+      type = type->getPointeeType().getCanonicalType();
+    else if (const auto *array = type->getAsArrayTypeUnsafe())
+      type = array->getElementType().getCanonicalType();
+    else
+      break;
+  }
+  if (type.isNull())
+    return false;
+  const auto *tag = type->getAsTagDecl();
+  return tag && inaccessible_tag(tag);
+}
+
 std::string canonical_with_template_arguments(clang::QualType type) {
   if (type.isNull()) {
     return {};
@@ -279,6 +334,8 @@ struct Builder {
                                                  ast.getTypeSize(field.getType()));
       if (!width || width > 64)
         return "unsupported snapshot bit-field width: " + name;
+      if (unnamed_enumeration(field.getType()))
+        return "bit-field of an unnamed enumeration cannot be captured: " + name;
     }
     return capture.reject ? capture.reject(field.getType()) : std::string{};
   }
@@ -1257,6 +1314,20 @@ struct DescriptorEmitter {
     }
     auto *out = file.add_message_type();
     out->set_name(name);
+    // Protobuf rejects two fields whose names are equal once lowercased and stripped of
+    // underscores (their JSON names conflict), so a snapshot field keeps its own name only
+    // when it is alone in that sense.
+    const auto json_key = [](const std::string &field_name) {
+      std::string key;
+      for (const unsigned char c : field_name)
+        if (c != '_')
+          key += static_cast<char>(std::tolower(c));
+      return key;
+    };
+    std::unordered_map<std::string, std::size_t> json_keys;
+    if (snapshot)
+      for (const auto &f : m.fields)
+        ++json_keys[json_key(f.name)];
     for (const auto &f : m.fields) {
       auto *x = out->add_field();
       const bool simple =
@@ -1265,8 +1336,14 @@ struct DescriptorEmitter {
               f.name.begin(), f.name.end(),
               [](unsigned char c) { return std::isalnum(c) || c == '_'; }) &&
           !std::isdigit(static_cast<unsigned char>(f.name.front()));
-      x->set_name(snapshot || !simple ? "field_" + std::to_string(f.number) : f.name);
-      if (snapshot)
+      // A snapshot name that looks like a generated one would collide with it.
+      const bool own_name =
+          snapshot && simple && json_keys[json_key(f.name)] == 1 &&
+          !(f.name.rfind("field_", 0) == 0 && f.name.size() > 6 &&
+            std::all_of(f.name.begin() + 6, f.name.end(),
+                        [](unsigned char c) { return std::isdigit(c); }));
+      x->set_name(own_name || (!snapshot && simple) ? f.name : "field_" + std::to_string(f.number));
+      if (snapshot && !own_name)
         x->set_json_name(f.name);
       x->set_number(f.number);
       x->set_label(f.repeated ? FD::LABEL_REPEATED : FD::LABEL_OPTIONAL);
@@ -1620,10 +1697,42 @@ render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* co
   }
   std::ostringstream source;
   source << "namespace tracer::context_engine {\n";
-  for (const auto *record : unions)
-    source << "template <> struct UnionAlternatives<::" << record_spelling(record) << "> {\n"
+  // A tag that the generated code cannot name, because it is a private or protected member
+  // of a class, is named through an alias that an explicit instantiation obtains: access is
+  // not checked there, as it is not for the member the Grant instantiations name.
+  std::unordered_map<const clang::TagDecl *, std::string> aliases;
+  bool grant_type_emitted = false;
+  const auto spell = [&](const clang::TagDecl *tag, const std::string &spelling) {
+    if (!snapshot || !inaccessible_tag(tag))
+      return "::" + spelling;
+    const auto [found, inserted] = aliases.emplace(tag->getCanonicalDecl(), std::string{});
+    if (inserted) {
+      const auto number = std::to_string(aliases.size() - 1);
+      found->second = "::tracer::context_engine::snapshot_access::Type" + number;
+      source << "namespace snapshot_access {\n";
+      if (!grant_type_emitted) {
+        grant_type_emitted = true;
+        source << "template<class Tag, class T> struct GrantType {\n"
+                  "  friend constexpr auto granted_type(Tag) { return static_cast<T*>(nullptr); }\n"
+                  "};\n";
+      }
+      source << "struct TypeTag" << number << " { friend constexpr auto granted_type(TypeTag"
+             << number << "); };\n"
+             << "template struct GrantType<TypeTag" << number << ", ::" << spelling << ">;\n"
+             << "using Type" << number << " = std::remove_pointer_t<decltype(granted_type(TypeTag"
+             << number << "{}))>;\n}\n";
+    }
+    return found->second;
+  };
+  const auto record_name = [&](const clang::CXXRecordDecl *record) {
+    return spell(record, record_spelling(record));
+  };
+  for (const auto *record : unions) {
+    const auto type_name = record_name(record);
+    source << "template <> struct UnionAlternatives<" << type_name << "> {\n"
            << " static constexpr const char *text = "
            << string_literal(union_alternatives(record)) << ";\n};\n";
+  }
   std::size_t next_tag = 0;
   if (snapshot) {
     source << "namespace snapshot_access {\n"
@@ -1656,15 +1765,15 @@ render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* co
   // definition comes later, and a template that names it must find the
   // specialization, not instantiate the scalar primary.
   for (const auto *record : records) {
-    const auto type_name = record_spelling(record);
-    source << "template <> struct Codec<::" << type_name << "> {\n"
-           << " static bool write_fields(BoundedProtoWriter& w, const ::" << type_name
+    const auto type_name = record_name(record);
+    source << "template <> struct Codec<" << type_name << "> {\n"
+           << " static bool write_fields(BoundedProtoWriter& w, const " << type_name
            << "& value, EncodeBudget& budget, std::uint32_t& field_number) noexcept;\n"
-           << " static bool write(BoundedProtoWriter& w, std::uint32_t field, const ::"
+           << " static bool write(BoundedProtoWriter& w, std::uint32_t field, const "
            << type_name << "& value, EncodeBudget& budget) noexcept;\n};\n";
   }
   for (const auto *record : records) {
-    const auto type_name = record_spelling(record);
+    const auto type_name = record_name(record);
     std::ostringstream fields;
     std::unordered_map<const clang::CXXRecordDecl *, bool> seen_bases;
     const auto emit_fields = [&](auto &&emit, const clang::CXXRecordDecl *r,
@@ -1680,15 +1789,15 @@ render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* co
         if (is_marker(base.getType()))
           continue;
         const auto *br = base.getType()->getAsCXXRecordDecl();
-        const auto base_name = record_spelling(br);
+        const auto base_name = record_name(br);
         if (snapshot) {
           // An otherwise valid derived-to-base reference conversion can
           // ignore base access with the explicit cast syntax.
-          emit(emit, br, "((const ::" + base_name + "&)" + object + ")",
+          emit(emit, br, "((const " + base_name + "&)" + object + ")",
                base.isVirtual());
         } else {
-          fields << "  if (!Codec<::" << base_name
-                 << ">::write_fields(w, static_cast<const ::" << base_name
+          fields << "  if (!Codec<" << base_name
+                 << ">::write_fields(w, static_cast<const " << base_name
                  << "&>(value), budget, field_number)) return false;\n";
         }
       }
@@ -1734,7 +1843,19 @@ render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* co
             result.error = "unsupported snapshot bit-field width: " + name;
             return;
           }
-          expression = "snapshot_access::bit_field<" + canonical(field->getType()) +
+          if (unnamed_enumeration(field->getType())) {
+            result.error = "bit-field of an unnamed enumeration cannot be captured: " + name;
+            return;
+          }
+          // The type as C++ spells it: bool, not _Bool; an enumeration through a name the
+          // generated code can use.
+          clang::PrintingPolicy policy(ast.getLangOpts());
+          policy.SuppressTagKeyword = true;
+          const auto bit_type = field->getType().getCanonicalType().getUnqualifiedType();
+          const auto bit_spelling = bit_type.getAsString(policy);
+          const auto *bit_enum = llvm::dyn_cast_or_null<clang::EnumDecl>(bit_type->getAsTagDecl());
+          expression = "snapshot_access::bit_field<" +
+                       (bit_enum ? spell(bit_enum, bit_spelling) : bit_spelling) +
                        ">(__builtin_addressof(" + object + "), " +
                        std::to_string(ast.getASTRecordLayout(r).getFieldOffset(field->getFieldIndex())) +
                        ", " + std::to_string(width) + ")";
@@ -1764,13 +1885,13 @@ render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* co
     emit_fields(emit_fields, record, "value", false);
     if (!result.error.empty())
       return result;
-    source << "inline bool Codec<::" << type_name
-           << ">::write_fields(BoundedProtoWriter& w, const ::" << type_name
+    source << "inline bool Codec<" << type_name
+           << ">::write_fields(BoundedProtoWriter& w, const " << type_name
            << "& value, EncodeBudget& budget, std::uint32_t& field_number) "
               "noexcept {\n" << fields.str();
     source << "  return true;\n}\n"
-           << "inline bool Codec<::" << type_name
-           << ">::write(BoundedProtoWriter& w, std::uint32_t field, const ::"
+           << "inline bool Codec<" << type_name
+           << ">::write(BoundedProtoWriter& w, std::uint32_t field, const "
            << type_name << "& value, EncodeBudget& budget) noexcept {\n"
            << "  if (budget.max_items > budget.item_cap || !w.begin_message(field)) "
               "return false; std::uint32_t field_number=1; const bool "

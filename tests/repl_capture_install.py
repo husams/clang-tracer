@@ -2,8 +2,9 @@
 
 The fixture (tests/fixtures/repl_capture_install.*) is built with the GCC 8.5 g++ the tracer SDK
 ships (the project compiler without one). `use_all` takes every record that capture leaves out
-by name plus a `Sibling` it can encode, `use_contained` takes records the schema accepts and the
-generated codec cannot spell, and both return 1 and count their calls. One "g" byte makes the
+by name, an `Owner` whose nested type only the class can name, and a `Sibling` they can encode;
+`use_contained` takes a record the schema accepts and the generated codec cannot spell. Both
+return 1 and count their calls. One "g" byte makes the
 fixture call every function once, so every count below is exact. Each probe is installed once
 and every record is checked on it.
 
@@ -13,9 +14,10 @@ Checked here (what a partial snapshot is has tests/repl_partial_capture.py):
     adapter keeps in layout) is reported with its reason, on the direct route (--include) and
     the prepared route (%probe prepare); the sibling is captured whole, the result is 1, each
     call fires exactly one event, and the target keeps running;
-  * a record the schema accepts but whose generated codec does not compile (a private nested
-    type, a type in an anonymous namespace) is reported UNSUPPORTED, with the compiler's first
-    error, and the validation report says that capture was disabled;
+  * a record with a private nested type is captured whole, the generated code naming the type
+    through an alias; a record the schema accepts but whose generated codec does not compile (a
+    type in an anonymous namespace) is reported UNSUPPORTED, with the compiler's first error,
+    and the validation report says that capture was disabled;
   * so is capture code that fails to compile for any other reason (TRACER_TEST_BREAK_CAPTURE
     forces that), for an invocation callback, for a callback that reads the receiver of a
     method the agent rebuilds from debug data, and for a shared-context callback;
@@ -44,49 +46,37 @@ NOT_COMPILED = "the generated capture code did not compile"
 
 RECORDS = ("ThreadId", "ErrorCode", "ExceptionPtr", "ExceptionPtr", "Nested", "AnonStruct",
            "AnonGroup")
+# The record beside them whose nested type is private, and its members (field number to value).
+OWNER = ("Owner", "COMPLETE", [], {2: 6})
 STANDARD_REASON = "unsupported standard type: "
 UNNAMED_REASON = "unnamed record type cannot be captured automatically"
-# The argument records of use_all in order, and what each snapshot reports on a route: UNSUPPORTED
-# with a detail, or PARTIAL with the members left out ((name, reason, number, the record that
-# declares it)) and the members captured (field number to value). The direct route reads public
-# members only, so it names the pointer a record keeps where the prepared route names the type.
+# The argument records of use_all in order, and what each snapshot reports on either route:
+# UNSUPPORTED with a detail, or PARTIAL with the members left out ((name, reason, number, the
+# record that declares it)) and the members captured (field number to value).
 THREAD_ID = ("ThreadId", "PARTIAL",
              [("id", STANDARD_REASON + "std::thread::id", 1, "capi::ThreadId")], {2: 5})
 NESTED = ("Nested", "PARTIAL",
           [("id", STANDARD_REASON + "std::thread::id", 1, "capi::Middle")], {1: 1})
 ANON_STRUCT = ("AnonStruct", "PARTIAL", [("inner", UNNAMED_REASON, 1, "capi::AnonStruct")], {2: 3})
-EXPECTED = {
-    "direct": (
-        THREAD_ID,
-        ("ErrorCode", "UNSUPPORTED", "unsupported pointer/reference field: _M_cat"),
-        ("ExceptionPtr", "UNSUPPORTED", "unsupported pointer/reference field: _M_exception_object"),
-        ("ExceptionPtr", "UNSUPPORTED", "unsupported pointer/reference field: _M_exception_object"),
-        NESTED,
-        ANON_STRUCT,
-        ("AnonGroup", "PARTIAL",
-         [("a", UNNAMED_REASON, 1, "capi::AnonGroup"),
-          ("b", "unsupported field type 'capi::AnonGroup::(unnamed)[2]': b", 2, "capi::AnonGroup")],
-         {3: 9}),
-    ),
-    "prepared": (
-        THREAD_ID,
-        ("ErrorCode", "UNSUPPORTED", STANDARD_REASON + "std::error_code"),
-        ("ExceptionPtr", "UNSUPPORTED", STANDARD_REASON + "std::__exception_ptr::exception_ptr"),
-        ("ExceptionPtr", "UNSUPPORTED", STANDARD_REASON + "std::__exception_ptr::exception_ptr"),
-        NESTED,
-        ANON_STRUCT,
-        ("AnonGroup", "PARTIAL",
-         [("a", UNNAMED_REASON, 1, "capi::AnonGroup"), ("b", UNNAMED_REASON, 2, "capi::AnonGroup")],
-         {3: 9}),
-    ),
-}
+EXPECTED = (
+    THREAD_ID,
+    ("ErrorCode", "UNSUPPORTED", STANDARD_REASON + "std::error_code"),
+    ("ExceptionPtr", "UNSUPPORTED", STANDARD_REASON + "std::__exception_ptr::exception_ptr"),
+    ("ExceptionPtr", "UNSUPPORTED", STANDARD_REASON + "std::__exception_ptr::exception_ptr"),
+    NESTED,
+    ANON_STRUCT,
+    ("AnonGroup", "PARTIAL",
+     [("a", UNNAMED_REASON, 1, "capi::AnonGroup"), ("b", UNNAMED_REASON, 2, "capi::AnonGroup")],
+     {3: 9}),
+    OWNER,
+)
 # Without partial capture, which a failed capture falls back to, a record that has a member left
 # out is not captured at all, on either route.
 WHOLE_RECORD = (
     "unsupported standard type: std::thread::id",
-    "unsupported pointer/reference field: _M_cat",
-    "unsupported pointer/reference field: _M_exception_object",
-    "unsupported pointer/reference field: _M_exception_object",
+    STANDARD_REASON + "std::error_code",
+    STANDARD_REASON + "std::__exception_ptr::exception_ptr",
+    STANDARD_REASON + "std::__exception_ptr::exception_ptr",
     "unsupported standard type: std::thread::id",
     UNNAMED_REASON,
     UNNAMED_REASON,
@@ -94,7 +84,7 @@ WHOLE_RECORD = (
 
 # The argument records of use_contained: accepted by the schema; whether the generated code
 # compiles is only known to the compiler.
-CONTAINED = ("Owner", "Local")
+CONTAINED = ("Local",)
 
 # Makes the agent's generated capture code fail to compile, whatever the type.
 BREAK_CAPTURE = "TRACER_TEST_BREAK_CAPTURE"
@@ -182,7 +172,8 @@ class Prepared(Route):
 
 ALL_SELECTOR = ("capi::use_all(const capi::ThreadId &, const capi::ErrorCode &, "
                 "const capi::ExceptionPtr &, const capi::ExceptionPtr &, const capi::Nested &, "
-                "const capi::AnonStruct &, const capi::AnonGroup &, const capi::Sibling &)")
+                "const capi::AnonStruct &, const capi::AnonGroup &, const capi::Owner &, "
+                "const capi::Sibling &)")
 
 
 def run_passes(target):
@@ -213,26 +204,30 @@ def check_record(argument, expected):
     omitted, captured = rest
     owners = dict(entry.split("=", 1) for entry in snapshot["recordTypes"])
     left_out = [(entry["name"], entry["reason"], entry["number"], owners[entry["recordType"]])
-                for entry in snapshot["unavailable"]]
-    assert left_out == omitted, (record, snapshot["unavailable"])
-    for entry in snapshot["unavailable"]:
+                for entry in snapshot.get("unavailable", [])]
+    assert left_out == omitted, (record, snapshot.get("unavailable"))
+    for entry in snapshot.get("unavailable", []):
         assert entry["cppType"] and (entry["cppType"] == "std::thread::id" or
                                      "(unnamed" in entry["cppType"]), entry
     members = {number: zigzag(value) for number, value in
                varints(varints(base64.b64decode(snapshot["payload"]))[0][1])
                if isinstance(value, int)}
     assert members == captured, (record, members)
+    if record == "Owner":
+        # The private nested struct is the record's first member.
+        secret = dict(varints(dict(varints(varints(base64.b64decode(snapshot["payload"]))[0][1]))[1]))
+        assert zigzag(secret[1]) == 4, secret
 
 
 def check_unsupported(session, route, probe, counts):
-    """Every record of use_all is reported with its members left out, the sibling whole."""
+    """Every record of use_all is reported with its members left out, the others whole."""
     events = session.events(probe, "POST", PASSES, f"{route}_all")
     assert len(events) == PASSES, len(events)
     for event in events:
         check_event(event, 1)
         *records, sibling = event["arguments"]
-        assert len(records) == len(RECORDS), event
-        for argument, expected in zip(records, EXPECTED[route]):
+        assert len(records) == len(EXPECTED), event
+        for argument, expected in zip(records, EXPECTED):
             check_record(argument, expected)
         decode_sibling(sibling["snapshot"])
     # The function ran once per call, whatever the probe did.
@@ -249,7 +244,7 @@ def check_direct(session, root, compiler):
     counts = run_passes(session.target)
     for event in session.events(contained_probe, "POST", PASSES, "direct_contained"):
         check_event(event, 1)
-        assert len(event["arguments"]) == 3, event
+        assert len(event["arguments"]) == 2, event
         # No value is captured when the capture code does not compile.
         for argument, record in zip(event["arguments"], (*CONTAINED, "Sibling")):
             snapshot = argument["snapshot"]
@@ -325,15 +320,16 @@ def check_forced_failure(repl, server, agent, executable, stack, root, compiler)
     counts = run_passes(session.target)
     for event in session.events(invocation, "POST", PASSES, "forced_invocation"):
         check_event(event, 1)
-        *records, sibling = event["arguments"]
+        *records, owner, sibling = event["arguments"]
         for argument, record, detail in zip(records, RECORDS, WHOLE_RECORD):
             assert argument["snapshot"]["status"] == "UNSUPPORTED", argument
             assert argument["snapshot"]["detail"] == detail, argument
-        snapshot = sibling["snapshot"]
-        assert snapshot["status"] == "UNSUPPORTED", snapshot
-        # The first error of the failed attempt is part of the detail.
-        assert snapshot["detail"].startswith(NOT_COMPILED + ": "), snapshot
-        assert BREAK_CAPTURE in snapshot["detail"], snapshot
+        for argument in (owner, sibling):
+            snapshot = argument["snapshot"]
+            assert snapshot["status"] == "UNSUPPORTED", snapshot
+            # The first error of the failed attempt is part of the detail.
+            assert snapshot["detail"].startswith(NOT_COMPILED + ": "), snapshot
+            assert BREAK_CAPTURE in snapshot["detail"], snapshot
     assert counts["all"] == PASSES, counts
     for event in session.events(receiver, "POST", PASSES, "forced_receiver"):
         check_event(event, 4)

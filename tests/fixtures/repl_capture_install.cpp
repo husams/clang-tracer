@@ -9,12 +9,12 @@ Calls calls;
 __attribute__((noinline)) int use_all(const ThreadId &, const ErrorCode &,
                                       const ExceptionPtr &, const ExceptionPtr &,
                                       const Nested &, const AnonStruct &, const AnonGroup &,
-                                      const Sibling &) {
+                                      const Owner &, const Sibling &) {
   ++calls.all;
   return 1;
 }
 
-__attribute__((noinline)) int use_contained(const Owner &, const Local &, const Sibling &) {
+__attribute__((noinline)) int use_contained(const Local &, const Sibling &) {
   ++calls.contained;
   return 1;
 }
@@ -45,8 +45,8 @@ void run_once() {
   const Nested nested;
   const AnonStruct anon_struct;
   const AnonGroup anon_group;
-  use_all(thread_id, error_code, empty, set, nested, anon_struct, anon_group, sibling);
-  use_contained(Owner(), Local(), sibling);
+  use_all(thread_id, error_code, empty, set, nested, anon_struct, anon_group, Owner(), sibling);
+  use_contained(Local(), sibling);
   Holder().use(Plain());
 }
 

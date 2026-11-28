@@ -54,7 +54,7 @@ struct AnonGroup {
   int tail = 9;
 };
 
-// Types the schema accepts and the generated codec cannot spell.
+// A type only its class can name: the generated codec reaches it through an alias.
 class Owner {
   struct Secret {
     int v = 4;
@@ -65,6 +65,7 @@ public:
   int tail = 6;
   CAPI_PAD
 };
+// A type the schema accepts and no generated code can spell: it is in an anonymous namespace.
 namespace {
 struct Hidden {
   int v = 5;
@@ -75,12 +76,13 @@ struct Local {
   int tail = 8;
 };
 
-// Takes every record that capture reports by name, and the one it can encode.
+// Takes every record that capture reports by name, a private nested type it can encode, and the
+// one it can encode.
 int use_all(const ThreadId &, const ErrorCode &, const ExceptionPtr &empty,
             const ExceptionPtr &set, const Nested &, const AnonStruct &, const AnonGroup &,
-            const Sibling &);
-// Takes the records the schema accepts and the generated codec cannot spell.
-int use_contained(const Owner &, const Local &, const Sibling &);
+            const Owner &, const Sibling &);
+// Takes the record that the schema accepts and the generated codec cannot spell.
+int use_contained(const Local &, const Sibling &);
 
 // How often each function ran.
 struct Calls {

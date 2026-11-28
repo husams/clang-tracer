@@ -2775,12 +2775,52 @@ and numeric ranges. For classes with constructor-only/const members, specialize
 from your constructor or factory. This custom conversion runs locally.
 
 Automatic target capture uses complete ABI-validated layouts and serializable
-fields, including nested records and supported STL members. Prepared layouts
-can include private and protected fields. Bit-fields, volatile class storage,
-arbitrary raw pointees, wide/custom-character strings and standard types
+fields, including nested records and supported STL members. Both capture routes,
+`%probe inject --include header.hpp` and `%probe prepare` followed by
+`%probe inject --prepared`, read a record with the same rules:
+
+| Member | Captured as |
+| --- | --- |
+| A private or protected member, and the members of a private or protected base | Its value, like a public member. |
+| A member whose type is declared private or protected in its class (a nested struct, class template or enumeration) | Its value. A bit-field of an unnamed enumeration is left out. |
+| A bit-field of up to 64 bits (`bool`, integer or enumeration) | Its value. An unnamed bit-field is padding and is skipped. |
+| A built-in array of any dimension | Every element. |
+| A raw pointer, a function pointer or a reference | The address it holds. The object it points to is not read. |
+| `std::pair`, `std::tuple` | `first` and `second`; `item_0`, `item_1`, ... |
+| `std::variant` | `index` and the active `alternative_N`. |
+| `std::unique_ptr`, `std::shared_ptr` (default deleter) | `address`, a copy of the owned object in `value`, and `omitted` when the copy was left out. A `std::unique_ptr<T[]>` stores no length, so only its address is captured. |
+| `std::weak_ptr` | `expired`. |
+| `std::any` | `kind` and the `int`, `bool` or `std::string` it holds, or the name of its type. |
+| `std::string_view` (plain `char`) | The characters it refers to. |
+
+Volatile class storage, wide/custom-character strings and standard types
 without a codec (such as `std::mutex` or `std::ostringstream`) are unavailable
 for general automatic record capture.
-One such member does not take the other members with it. A record that has
+
+Two things still need a prepared package. A method's receiver is captured only
+on the prepared route. A raw pointer or reference member is followed to the
+object it points to only by the policy a prepared package carries (see
+*Followed-member limits* above); the direct route keeps the address.
+
+On the direct route the record definition comes from the header you pass, so it
+is compared with the target's debug data before it is used. A record whose
+members are all built-in types is compared member by member when the probe is
+resolved, and a difference rejects the probe. A record whose debug data
+describes bases, arrays, nested records or bit-fields is compared member by
+member (name, offset, size and bit-field width) before capture; on a difference
+its snapshot is `UNSUPPORTED` and the detail names the member, for example
+`the header's layout of app::Order does not match the target's debug data:
+member app::Order::total is at bit 64 in the header and at bit 32 in the
+target`. A record the debug data does not describe member by member (it has a
+standard-library member, a pointer to a class, an enumeration or virtual
+functions, or this module's debug data only declares it) is compared by size
+and alignment only.
+
+Capturing private members makes a snapshot larger than its public part. A value
+that no longer fits the payload is a `LIMIT_EXCEEDED` snapshot; raise
+`--snapshot-slice` (and `--snapshot-arena`) on `%probe inject`.
+
+One member that cannot be captured does not take the other members with it. A record that has
 members it cannot capture, and members it can, is captured as a `PARTIAL`
 snapshot: the members that can be captured keep their values and their field
 numbers, and each member that was left out is listed with the reason, in the

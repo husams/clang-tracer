@@ -278,6 +278,90 @@ std::string first_unavailable_reason(const context_engine::SchemaMessage &messag
   return reasons.empty() ? std::string{} : reasons.begin()->second;
 }
 
+// Why the record a header declares is not laid out as the target's debug data describes
+// it; empty when they agree. Debug data that describes no member (an opaque record) says
+// nothing here: such a record was accepted by its size and alignment when the probe was
+// resolved. Only what decides where capture reads is compared.
+std::string layout_mismatch(clang::ASTContext &ast, const clang::CXXRecordDecl *declared,
+                            const clangtracer::v1::DebugInfo &expected,
+                            const std::string &path) {
+  const auto *record = declared ? declared->getDefinition() : nullptr;
+  if (expected.record_is_opaque() || (!expected.fields_size() && !expected.bases_size()) ||
+      !record || record->isDependentType())
+    return {};
+  if (record->isUnion() != expected.record_is_union())
+    return path + (record->isUnion() ? " is a union in the header and not in the target"
+                                     : " is not a union in the header but is in the target");
+  const auto &layout = ast.getASTRecordLayout(record);
+  const auto size = static_cast<std::uint64_t>(layout.getSize().getQuantity());
+  if (size != expected.record_size())
+    return path + " is " + std::to_string(size) + " bytes in the header and " +
+           std::to_string(expected.record_size()) + " in the target";
+  if (record->getNumVBases() != 0)
+    return path + " has virtual bases in the header";
+  if (record->getNumBases() != static_cast<unsigned>(expected.bases_size()))
+    return path + " has " + std::to_string(record->getNumBases()) + " base classes in the header and " +
+           std::to_string(expected.bases_size()) + " in the target";
+  int base_index = 0;
+  for (const auto &base : record->bases()) {
+    const auto &wanted = expected.bases(base_index++);
+    const auto *base_record = base.getType()->getAsCXXRecordDecl();
+    const auto where = path + " base " + wanted.record().record_name();
+    if (!base_record)
+      return where + " is not a class in the header";
+    const auto offset = static_cast<std::uint64_t>(layout.getBaseClassOffset(base_record).getQuantity());
+    if (offset != wanted.byte_offset())
+      return where + " is at offset " + std::to_string(offset) + " in the header and " +
+             std::to_string(wanted.byte_offset()) + " in the target";
+    if (auto reason = layout_mismatch(ast, base_record, wanted.record(), where); !reason.empty())
+      return reason;
+  }
+  std::vector<const clang::FieldDecl *> fields;
+  for (const auto *field : record->fields())
+    if (!field->isUnnamedBitField())
+      fields.push_back(field);
+  if (fields.size() != static_cast<std::size_t>(expected.fields_size()))
+    return path + " has " + std::to_string(fields.size()) + " data members in the header and " +
+           std::to_string(expected.fields_size()) + " in the target";
+  for (std::size_t i = 0; i < fields.size(); ++i) {
+    const auto *field = fields[i];
+    const auto &wanted = expected.fields(static_cast<int>(i));
+    const auto where = "member " + path + "::" + wanted.name();
+    if (field->getNameAsString() != wanted.name())
+      return where + " is named '" + field->getNameAsString() + "' in the header";
+    const auto offset = layout.getFieldOffset(field->getFieldIndex());
+    const auto wanted_offset = wanted.bit_size() ? wanted.bit_offset() : wanted.byte_offset() * 8;
+    if (offset != wanted_offset)
+      return where + " is at bit " + std::to_string(offset) + " in the header and at bit " +
+             std::to_string(wanted_offset) + " in the target";
+    if (field->isBitField() != (wanted.bit_size() != 0) ||
+        (field->isBitField() && field->getBitWidthValue() != wanted.bit_size()))
+      return where + " is " +
+             (field->isBitField() ? std::to_string(field->getBitWidthValue()) + " bits wide"
+                                  : std::string("not a bit-field")) +
+             " in the header and " +
+             (wanted.bit_size() ? std::to_string(wanted.bit_size()) + " bits wide"
+                                : std::string("not a bit-field")) +
+             " in the target";
+    const auto bits = ast.getTypeSize(field->getType());
+    if (bits != wanted.byte_size() * 8)
+      return where + " is " + std::to_string(bits) + " bits in the header and " +
+             std::to_string(wanted.byte_size() * 8) + " in the target";
+    if (wanted.has_record()) {
+      auto type = field->getType();
+      while (const auto *array = ast.getAsArrayType(type))
+        type = array->getElementType();
+      const auto *element = type->getAsCXXRecordDecl();
+      if (!element)
+        return where + " is not a class in the header";
+      if (auto reason = layout_mismatch(ast, element, wanted.record(), path + "::" + wanted.name());
+          !reason.empty())
+        return reason;
+    }
+  }
+  return {};
+}
+
 ValueSnapshotCode make_code(clang::ASTContext &ast,
                             const clangtracer::v1::ProbeSpec &spec, bool follow_members,
                             context_engine::CapturePlan *plan,
@@ -358,9 +442,11 @@ ValueSnapshotCode make_code(clang::ASTContext &ast,
       selection.names.emplace_back(name);
     }
   }
-  const auto access = tracer::prepared::is_typed_version(spec.prepared().format_version())
-      ? context_engine::CodecAccess::snapshot_members
-      : context_engine::CodecAccess::public_members;
+  // Automatic capture reads a value the way the target laid it out, on every route:
+  // private members, bit-fields, arrays, pointers and the standard types that have
+  // a snapshot form. The public-member rules are those of State<T> schemas.
+  const bool typed_prepared = tracer::prepared::is_typed_version(spec.prepared().format_version());
+  const auto access = context_engine::CodecAccess::snapshot_members;
   const auto prepare_schema = [&](Entry &entry, clang::QualType type,
                                   bool is_volatile,
                                   llvm::StringRef error_subject) {
@@ -441,6 +527,22 @@ ValueSnapshotCode make_code(clang::ASTContext &ast,
       }
     }
     prepare_schema(entry, type, is_volatile, "snapshot");
+    // A header is accepted for a record by size and alignment where the target's layout is
+    // rich, so check that it puts the members where the target does before reading them.
+    if (!typed_prepared && entry.error.empty()) {
+      const clangtracer::v1::DebugInfo *described = nullptr;
+      if (role == Role::argument) {
+        if (index < unsigned(info.arguments_size()) && info.arguments(int(index)).has_object_type())
+          described = &info.arguments(int(index)).object_type();
+      } else if (role == Role::result && info.has_result_object_type()) {
+        described = &info.result_object_type();
+      }
+      if (const auto *record = described ? type->getAsCXXRecordDecl() : nullptr)
+        if (const auto reason = layout_mismatch(ast, record, *described, entry.cpp_type);
+            !reason.empty())
+          entry.error = "the header's layout of " + entry.cpp_type +
+                        " does not match the target's debug data: " + reason;
+    }
     entries.push_back(std::move(entry));
   };
   clang::PrintingPolicy snapshot_policy(ast.getLangOpts());
@@ -801,8 +903,7 @@ ValueSnapshotCode make_code(clang::ASTContext &ast,
   } else if (spec.snapshot_return_pointee() && function->getReturnType()->isPointerType()) {
     add(0, Role::result, function->getReturnType()->getPointeeType(), true);
   }
-  if (access == context_engine::CodecAccess::snapshot_members &&
-      spec.signature().kind() == clangtracer::v1::METHOD) {
+  if (typed_prepared && spec.signature().kind() == clangtracer::v1::METHOD) {
     const auto receiver = tracer_alias(ast, "ResolvedTarget");
     // A method can destroy its receiver. Both events retain the owned
     // entry snapshot instead of accessing the object after the call.
