@@ -989,6 +989,21 @@ function(tracer_add_native_repl)
           --require-gcc)
       set_tests_properties(native_repl_capture_abi_values_gcc PROPERTIES TIMEOUT 900
         SKIP_RETURN_CODE 77)
+      # Wide strings and views (issue #177) in automatic capture, on the direct and the prepared
+      # route. The test builds its fixture with the project compiler and, in the second test, with a
+      # GCC (skipped, exit 77, without one).
+      add_test(NAME native_repl_capture_wide_strings
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/repl_capture_wide_strings.py"
+          --repl $<TARGET_FILE:clang-tracer-repl> --server $<TARGET_FILE:clang-tracer-server>
+          --agent $<TARGET_FILE:clang_tracer_agent> --compiler "${CMAKE_CXX_COMPILER}")
+      set_tests_properties(native_repl_capture_wide_strings PROPERTIES TIMEOUT 900)
+      add_test(NAME native_repl_capture_wide_strings_gcc
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/repl_capture_wide_strings.py"
+          --repl $<TARGET_FILE:clang-tracer-repl> --server $<TARGET_FILE:clang-tracer-server>
+          --agent $<TARGET_FILE:clang_tracer_agent> --compiler "${_unnamed_receiver_gcc}"
+          --require-gcc)
+      set_tests_properties(native_repl_capture_wide_strings_gcc PROPERTIES TIMEOUT 900
+        SKIP_RETURN_CODE 77)
       # Narrow and unsigned 32-bit integers in DWARF-resolved signatures (issue #145), built by the
       # project compiler and, in the second test, rebuilt by the test with a GCC (skipped, exit 77,
       # without one).

@@ -1,5 +1,7 @@
 #include <cstddef>
+#include <initializer_list>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace generic_payload {
@@ -46,4 +48,28 @@ struct Scalars {
   std::vector<Number> numbers{Number{8}};
 };
 using Abi = Scalars;
+
+// Wide strings and views (issue #177), with the units that are not text.
+inline std::u16string units16(std::initializer_list<char16_t> units) {
+  return std::u16string(units.begin(), units.end());
+}
+inline std::u32string units32(std::initializer_list<char32_t> units) {
+  return std::u32string(units.begin(), units.end());
+}
+struct Wide {
+  std::wstring wide = L"wide \u00e9 \U0001F600";
+  std::u16string ascii = u"hello";
+  std::u16string bmp = u"caf\u00e9 \u4e2d";
+  std::u16string supplementary = u"a\U0001F600b";
+  std::u16string with_nul = std::u16string(u"a\0b", 3);
+  std::u16string empty;
+  std::u16string high_surrogate = units16({0xD800, u'x'});
+  std::u16string low_surrogate = units16({u'x', 0xDC00});
+  std::u32string supplementary32 = U"a\U0001F600b";
+  std::u32string invalid32 = units32({0x110000, 0xD800, U'x'});
+  std::u16string_view view = u"borrowed";
+  std::wstring_view wide_view = L"wv";
+  std::vector<std::u32string> many{U"one", U"t\U0001F600o"};
+};
+using Texts = Wide;
 } // namespace generic_payload

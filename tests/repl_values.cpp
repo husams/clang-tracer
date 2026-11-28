@@ -5,7 +5,9 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
+#include <vector>
 
 #include "events.hpp"
 #include "../src/bounded_proto.hpp"
@@ -954,6 +956,246 @@ void abi_values() {
           "an integer without the options is not an enumeration");
 }
 
+// Wide strings (issue #177): a std::wstring, std::u16string, std::u32string or a view of one
+// is captured as a record of its code units. The exact units come back through as<>() of the
+// matching character type; text() is for display.
+void wide_string_values() {
+  // A captured string: `values` are code units of `width` bytes in the given byte order.
+  const auto wide = [](const char *type, unsigned width, bool big_endian,
+                       const std::vector<std::uint32_t> &values) {
+    std::string bytes;
+    for (const auto value : values)
+      for (unsigned i = 0; i < width; ++i)
+        bytes += static_cast<char>(
+            (value >> (8 * (big_endian ? width - 1 - i : i))) & 0xff);
+    const std::string encoding =
+        std::string(width == 2 ? "utf-16" : "utf-32") + (big_endian ? "be" : "le");
+    return EventValue{EventValue::Object{{"encoding", EventValue{encoding}},
+                                         {"unit_bytes", EventValue{std::uint64_t(width)}},
+                                         {"units", EventValue{std::move(bytes)}},
+                                         {"size", EventValue{std::uint64_t(values.size())}}},
+                      type};
+  };
+  const auto u16 = [&](const std::vector<std::uint32_t> &values, bool big_endian = false) {
+    return wide("std::u16string", 2, big_endian, values);
+  };
+  const auto u32 = [&](const std::vector<std::uint32_t> &values, bool big_endian = false) {
+    return wide("std::u32string", 4, big_endian, values);
+  };
+  const auto what = [](auto call) {
+    try {
+      call();
+    } catch (const std::exception &error) {
+      return std::string(error.what());
+    }
+    return std::string();
+  };
+
+  // The exact units, in either byte order, with a supplementary character, an embedded NUL,
+  // an unpaired high and low surrogate and the empty string.
+  const std::u16string mixed = std::u16string(u"caf\u00e9 \u4e2d ") + u"\U0001F600" +
+                               std::u16string(1, u'\0') + u"z";
+  const std::vector<std::uint32_t> mixed_units(mixed.begin(), mixed.end());
+  for (const bool big_endian : {false, true}) {
+    const auto value = u16(mixed_units, big_endian);
+    require(value.as<std::u16string>() == mixed && value.field("size").as<std::uint64_t>() ==
+                                                       mixed.size(),
+            "a UTF-16 string keeps its units, in either byte order");
+  }
+  require(u16({0xD800, 'a'}).as<std::u16string>() == std::u16string({0xD800, u'a'}) &&
+              u16({'a', 0xDC00}).as<std::u16string>() == std::u16string({u'a', 0xDC00}) &&
+              u16({0xDC00, 0xD800}).as<std::u16string>() == std::u16string({0xDC00, 0xD800}),
+          "an unpaired surrogate is kept as it is");
+  require(u16({}).as<std::u16string>().empty() && u32({}).as<std::u32string>().empty(),
+          "an empty string stays empty");
+  const std::u32string u32_mixed = std::u32string(U"caf\u00e9 \U0001F600") +
+                                   std::u32string(1, U'\0') + U"z";
+  const std::vector<std::uint32_t> u32_units(u32_mixed.begin(), u32_mixed.end());
+  for (const bool big_endian : {false, true})
+    require(u32(u32_units, big_endian).as<std::u32string>() == u32_mixed,
+            "a UTF-32 string keeps its units, in either byte order");
+  require(u32({0x110000, 0xD800, 0xDFFF, 0xFFFFFFFF}).as<std::u32string>() ==
+              std::u32string({0x110000, 0xD800, 0xDFFF, 0xFFFFFFFF}),
+          "a UTF-32 value that is not a character is kept as it is");
+  // The conversion goes by the width of the units, not by the name of the captured type.
+  require(wide("std::wstring", 4, false, {'w', 0x1F600}).as<std::u32string>() ==
+              std::u32string({U'w', 0x1F600}),
+          "a std::wstring with 4-byte units converts to std::u32string");
+  require(wide("std::u32string_view", 4, false, {'v'}).as<std::u32string>() ==
+              std::u32string(U"v"),
+          "a captured view converts to an owning string");
+  if (sizeof(wchar_t) == 4)
+    require(wide("std::wstring", 4, false, {'w', 0x1F600}).as<std::wstring>() ==
+                std::wstring({L'w', static_cast<wchar_t>(0x1F600)}),
+            "a std::wstring converts to std::wstring");
+  else
+    require(wide("std::wstring", 2, false, {'w'}).as<std::wstring>() == std::wstring(L"w"),
+            "a std::wstring converts to std::wstring");
+  require(u16({'a'}).cpp_type() == "std::u16string", "a captured string names its type");
+
+  // What is refused.
+  require(what([&] { (void)u16({'a'}).as<std::u32string>(); })
+                  .find("event string has 2-byte code units; std::u32string needs 4") !=
+              std::string::npos,
+          "a width mismatch names both widths");
+  require(what([&] { (void)u32({'a'}).as<std::u16string>(); })
+                  .find("event string has 4-byte code units; std::u16string needs 2") !=
+              std::string::npos,
+          "a width mismatch names both widths, the other way");
+  auto odd = u16({'a', 'b'});
+  auto odd_fields = odd.fields();
+  odd_fields["units"] = EventValue{std::string("a\0b", 3)};
+  rejects<std::invalid_argument>(
+      [&] { (void)EventValue{odd_fields, "std::u16string"}.as<std::u16string>(); },
+      "units that end inside a code unit are refused");
+  auto unknown_fields = u16({'a'}).fields();
+  unknown_fields["encoding"] = EventValue{std::string("utf-8")};
+  rejects<std::invalid_argument>(
+      [&] { (void)EventValue{unknown_fields, "std::u16string"}.as<std::u16string>(); },
+      "an unknown encoding is refused");
+  auto contradicting_fields = u16({'a'}).fields();
+  contradicting_fields["unit_bytes"] = EventValue{std::uint64_t(4)};
+  rejects<std::invalid_argument>(
+      [&] { (void)EventValue{contradicting_fields, "std::u16string"}.as<std::u16string>(); },
+      "an encoding that disagrees with the unit width is refused");
+  rejects<std::invalid_argument>([] { (void)EventValue{std::string("abc")}.as<std::u16string>(); },
+                                 "a narrow string is not a wide string");
+  rejects<std::invalid_argument>([] { (void)EventValue{std::int64_t(1)}.as<std::wstring>(); },
+                                 "a number is not a wide string");
+  rejects<std::invalid_argument>(
+      [] {
+        (void)EventValue{EventValue::Object{{"a", EventValue{std::int64_t(1)}}}}
+            .as<std::u32string>();
+      },
+      "a record is not a wide string");
+  rejects<std::invalid_argument>(
+      [&] {
+        (void)EventValue{u16({'a'}).fields(), "demo::Wrapper"}.as<std::u16string>();
+      },
+      "a record of another type that has the same parts is not a wide string");
+  const auto narrowed = what([&] { (void)u16({'a'}).as<std::string>(); });
+  require(narrowed.find("wide string") != std::string::npos &&
+              narrowed.find("as<std::u16string>()") != std::string::npos &&
+              narrowed.find("text()") != std::string::npos,
+          "a wide string is not a std::string and the error says what to use");
+
+  // is_string(): a narrow or a wide string.
+  require(EventValue{std::string("x")}.is_string() && u16({'a'}).is_string() &&
+              u32({}).is_string() && wide("std::wstring_view", 4, false, {'a'}).is_string() &&
+              !EventValue{std::int64_t(1)}.is_string() && !EventValue{}.is_string() &&
+              !EventValue{EventValue::Object{}}.is_string() &&
+              !EventValue{u16({'a'}).fields(), "demo::Wrapper"}.is_string(),
+          "is_string() is true for a narrow or a wide string only");
+
+  // text(): UTF-8 for display. A narrow string is not touched.
+  const std::string narrow("a\0b\xff", 4);
+  require(EventValue{narrow}.text() == narrow, "a narrow string is returned as it is");
+  require(u16({'h', 'i'}).text() == "hi", "ASCII");
+  require(u16(mixed_units).text() ==
+              std::string("caf\xc3\xa9 \xe4\xb8\xad \xf0\x9f\x98\x80", 14) + std::string(1, '\0') +
+                  "z",
+          "UTF-16 with a supplementary character and an embedded NUL");
+  require(u16(mixed_units, true).text() == u16(mixed_units).text(), "UTF-16 in either byte order");
+  require(u32(u32_units).text() ==
+              std::string("caf\xc3\xa9 \xf0\x9f\x98\x80", 10) + std::string(1, '\0') + "z",
+          "UTF-32 with a supplementary character and an embedded NUL");
+  const std::string replacement = "\xef\xbf\xbd";
+  require(u16({0xD800}).text() == replacement && u16({0xDC00}).text() == replacement,
+          "an unpaired surrogate becomes U+FFFD");
+  require(u16({0xD800, 'a'}).text() == replacement + "a" &&
+              u16({'a', 0xDC00}).text() == "a" + replacement &&
+              u16({0xDC00, 0xD800}).text() == replacement + replacement &&
+              u16({0xD800, 0xD800, 0xDC00}).text() == replacement + "\xf0\x90\x80\x80",
+          "only the units that are not part of a valid pair are replaced");
+  require(u32({0x110000}).text() == replacement && u32({0xD800}).text() == replacement &&
+              u32({0xDFFF}).text() == replacement && u32({0xFFFFFFFF}).text() == replacement &&
+              u32({0x10FFFF}).text() == "\xf4\x8f\xbf\xbf" && u32({0xFFFD}).text() == replacement,
+          "a UTF-32 value that is not a character becomes U+FFFD");
+  require(u32({0x7f, 0x80, 0x7ff, 0x800, 0xffff, 0x10000}).text() ==
+              "\x7f\xc2\x80\xdf\xbf\xe0\xa0\x80\xef\xbf\xbf\xf0\x90\x80\x80",
+          "the edges of each UTF-8 length");
+  require(u16({}).text().empty(), "an empty wide string has no text");
+  rejects<std::invalid_argument>([] { (void)EventValue{std::int64_t(1)}.text(); },
+                                 "a number has no text");
+  rejects<std::invalid_argument>([] { (void)EventValue{EventValue::Object{}}.text(); },
+                                 "a record has no text");
+  rejects<std::invalid_argument>(
+      [&] { (void)EventValue{odd_fields, "std::u16string"}.text(); },
+      "text() of units that end inside a code unit is refused");
+
+  // Through the snapshot decoder: a record of the four parts whose type is named by the
+  // record types of the event reads as a wide string.
+  using FD = google::protobuf::FieldDescriptorProto;
+  google::protobuf::FileDescriptorSet files;
+  auto *file = files.add_file();
+  file->set_name("wide_string.proto");
+  file->set_package("repl.test");
+  file->set_syntax("proto3");
+  const auto field = [](google::protobuf::DescriptorProto *message, const char *name, int number,
+                        FD::Type type, const char *type_name = "") {
+    auto *item = message->add_field();
+    item->set_name(name);
+    item->set_number(number);
+    item->set_type(type);
+    item->set_label(FD::LABEL_OPTIONAL);
+    if (*type_name)
+      item->set_type_name(type_name);
+  };
+  auto *text_message = file->add_message_type();
+  text_message->set_name("Text");
+  field(text_message, "encoding", 1, FD::TYPE_STRING);
+  field(text_message, "unit_bytes", 2, FD::TYPE_UINT64);
+  field(text_message, "units", 3, FD::TYPE_BYTES);
+  field(text_message, "size", 4, FD::TYPE_UINT64);
+  auto *holder = file->add_message_type();
+  holder->set_name("Holder");
+  field(holder, "label", 1, FD::TYPE_MESSAGE, ".repl.test.Text");
+  auto *root = file->add_message_type();
+  root->set_name("Root");
+  field(root, "value", 1, FD::TYPE_MESSAGE, ".repl.test.Holder");
+  google::protobuf::DescriptorPool pool;
+  require(pool.BuildFile(*file), "the wide string descriptor builds");
+  google::protobuf::DynamicMessageFactory factory(&pool);
+  std::unique_ptr<google::protobuf::Message> body(
+      factory.GetPrototype(pool.FindMessageTypeByName("repl.test.Root"))->New());
+  auto *held = body->GetReflection()->MutableMessage(body.get(), body->GetDescriptor()->field(0));
+  auto *text = held->GetReflection()->MutableMessage(held, held->GetDescriptor()->field(0));
+  const std::u16string wire_text = u"z\U0001F600\u00e9";
+  std::string wire_bytes;
+  for (const auto unit : wire_text) {
+    wire_bytes += static_cast<char>(unit & 0xff);
+    wire_bytes += static_cast<char>(unit >> 8);
+  }
+  const auto *tr = text->GetReflection();
+  const auto *td = text->GetDescriptor();
+  tr->SetString(text, td->FindFieldByName("encoding"), "utf-16le");
+  tr->SetUInt64(text, td->FindFieldByName("unit_bytes"), 2);
+  tr->SetString(text, td->FindFieldByName("units"), wire_bytes);
+  tr->SetUInt64(text, td->FindFieldByName("size"), wire_text.size());
+  api::TraceEvent message;
+  auto *argument = message.add_arguments();
+  argument->set_type(api::OBJECT);
+  argument->set_unsigned_value(1);
+  auto *captured = argument->mutable_snapshot();
+  captured->set_cpp_type("wide::Holder");
+  captured->set_root_type("repl.test.Root");
+  captured->set_descriptor_set(files.SerializeAsString());
+  captured->set_payload(body->SerializeAsString());
+  captured->set_status(clangtracer::context::v1::ValueSnapshot::COMPLETE);
+  captured->add_record_types("repl.test.Holder=wide::Holder");
+  captured->add_record_types("repl.test.Text=std::u16string");
+  const auto event = snapshot(message);
+  const auto decoded = event.argument_snapshot(0);
+  const auto &label = decoded.field("label");
+  require(label.cpp_type() == "std::u16string" && label.is_string() &&
+              label.as<std::u16string>() == wire_text &&
+              label.field("size").as<std::uint64_t>() == wire_text.size() &&
+              label.field("unit_bytes").as<std::uint64_t>() == 2 &&
+              label.field("encoding").as<std::string>() == "utf-16le" &&
+              label.text() == "z\xf0\x9f\x98\x80\xc3\xa9",
+          "a wide string survives the snapshot decoder");
+}
+
 int main() {
   try {
     partial_values();
@@ -962,6 +1204,7 @@ int main() {
     context_values();
     complex_values();
     abi_values();
+    wide_string_values();
     std::cout << "typed event value checks passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

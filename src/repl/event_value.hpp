@@ -199,6 +199,22 @@ inline long double decode_long_double(std::string_view format, std::string_view 
   }
   return negative ? -magnitude : magnitude;
 }
+
+template <class T> struct is_string_view : std::false_type {};
+template <class C, class Traits>
+struct is_string_view<std::basic_string_view<C, Traits>> : std::true_type {};
+
+// The character types a captured wide string converts to, and the name that errors give.
+template <class C> struct wide_string_unit : std::false_type {};
+template <> struct wide_string_unit<wchar_t> : std::true_type {
+  static constexpr const char *name = "std::wstring";
+};
+template <> struct wide_string_unit<char16_t> : std::true_type {
+  static constexpr const char *name = "std::u16string";
+};
+template <> struct wide_string_unit<char32_t> : std::true_type {
+  static constexpr const char *name = "std::u32string";
+};
 } // namespace detail
 
 // All strings, nested fields and elements own their data. Copies remain usable
@@ -232,6 +248,16 @@ public:
         descriptor_type_(std::move(descriptor_type)), container_role_(std::move(container_role)),
         unavailable_(std::move(unavailable)) {}
   bool matches_record_type(std::string_view name) const;
+  // A narrow string, or a wide string (std::wstring, std::u16string, std::u32string or a view
+  // of one) captured as a record of its code units.
+  bool is_string() const { return std::holds_alternative<std::string>(data_) || looks_wide(); }
+  // The string as UTF-8, for display. A narrow string is returned as it is. A wide string is
+  // transcoded: each valid scalar value becomes its UTF-8 sequence, and every code unit that is
+  // not part of a valid sequence (an unpaired surrogate, a UTF-32 value above U+10FFFF or in
+  // the surrogate range) becomes U+FFFD. An embedded NUL is kept. The text is not the exact
+  // content: read that with as<std::u16string>(), as<std::u32string>() or as<std::wstring>().
+  // Throws std::invalid_argument for a value that is not a string.
+  std::string text() const;
   const std::string &cpp_type() const { return type_; }
   const std::string &descriptor_type() const { return descriptor_type_; }
   const Data &data() const { return data_; }
@@ -298,7 +324,16 @@ public:
     } else if constexpr (std::is_same_v<std::remove_cv_t<T>, std::string>) {
       if (const auto *text = std::get_if<std::string>(&data_))
         return *text;
+      if (looks_wide())
+        throw std::invalid_argument(
+            "event value is a wide string: read its code units with as<std::wstring>(), "
+            "as<std::u16string>() or as<std::u32string>(), or its UTF-8 text with text()");
       throw std::invalid_argument("event value is not a string");
+    } else if constexpr (detail::is_string_view<std::remove_cv_t<T>>::value) {
+      static_assert(!std::is_same_v<T, T>,
+                    "event conversion returns owning values: a string_view into the event would "
+                    "dangle, so ask for the std::basic_string type (std::string, std::wstring, "
+                    "std::u16string or std::u32string)");
     } else if constexpr (std::is_enum_v<T>) {
       return static_cast<T>(as<std::underlying_type_t<T>>());
     } else if constexpr (detail::is_int128<std::remove_cv_t<T>>::value) {
@@ -337,6 +372,94 @@ public:
   }
 
 private:
+  template <class T, class Enable> friend struct EventCodec;
+
+  // The parts of a captured wide string: encoding (utf-16le, utf-16be, utf-32le or utf-32be),
+  // unit_bytes, units (the code units as stored) and size. Only the shape is checked.
+  bool looks_wide() const {
+    const auto *object = std::get_if<Object>(&data_);
+    if (!object || object->size() != 4)
+      return false;
+    static constexpr std::string_view known[] = {"std::wstring",      "std::u16string",
+                                                 "std::u32string",    "std::wstring_view",
+                                                 "std::u16string_view", "std::u32string_view"};
+    if (!type_.empty()) {
+      std::string_view type = type_;
+      if (type.substr(0, 2) == "::")
+        type.remove_prefix(2);
+      bool wide_type = false;
+      for (const auto name : known)
+        wide_type = wide_type || type == name;
+      if (!wide_type)
+        return false;
+    }
+    const auto encoding = object->find("encoding"), unit_bytes = object->find("unit_bytes"),
+               units = object->find("units"), size = object->find("size");
+    return encoding != object->end() && unit_bytes != object->end() && units != object->end() &&
+           size != object->end() &&
+           std::holds_alternative<std::string>(encoding->second.data_) &&
+           std::holds_alternative<std::uint64_t>(unit_bytes->second.data_) &&
+           std::holds_alternative<std::string>(units->second.data_) &&
+           std::holds_alternative<std::uint64_t>(size->second.data_);
+  }
+
+  struct WideUnits {
+    std::string_view bytes;
+    unsigned width;
+    bool big_endian;
+  };
+
+  // The code units of a captured wide string. Throws std::invalid_argument for a value that
+  // is not one, an encoding that is not known, or one that disagrees with the unit width.
+  WideUnits wide_units() const {
+    if (!looks_wide())
+      throw std::invalid_argument("event value is not a wide string");
+    const auto &object = std::get<Object>(data_);
+    const auto &encoding = std::get<std::string>(object.at("encoding").data_);
+    const auto unit_bytes = std::get<std::uint64_t>(object.at("unit_bytes").data_);
+    WideUnits parts{std::get<std::string>(object.at("units").data_), 0, false};
+    if (encoding == "utf-16le" || encoding == "utf-16be")
+      parts.width = 2;
+    else if (encoding == "utf-32le" || encoding == "utf-32be")
+      parts.width = 4;
+    else
+      throw std::invalid_argument("event string has an unknown encoding: " + encoding);
+    parts.big_endian = encoding.substr(6) == "be";
+    if (unit_bytes != parts.width)
+      throw std::invalid_argument("event string encoding " + encoding + " does not match its " +
+                                  std::to_string(unit_bytes) + "-byte code units");
+    if (parts.bytes.size() % parts.width != 0)
+      throw std::invalid_argument("event string ends inside a " + std::to_string(parts.width) +
+                                  "-byte code unit");
+    return parts;
+  }
+
+  static std::uint32_t wide_unit(const WideUnits &parts, std::size_t index) {
+    std::uint32_t value = 0;
+    for (unsigned i = 0; i < parts.width; ++i) {
+      const auto byte = static_cast<std::uint32_t>(
+          static_cast<unsigned char>(parts.bytes[index * parts.width + i]));
+      value |= byte << (8 * (parts.big_endian ? parts.width - 1 - i : i));
+    }
+    return value;
+  }
+
+  // The code units of a captured wide string as the local character type C, exactly. The
+  // width of the captured units must be the width of C.
+  template <class C> std::basic_string<C> wide_string() const {
+    const auto parts = wide_units();
+    if (parts.width != sizeof(C))
+      throw std::invalid_argument("event string has " + std::to_string(parts.width) +
+                                  "-byte code units; " + detail::wide_string_unit<C>::name +
+                                  " needs " + std::to_string(sizeof(C)));
+    std::basic_string<C> result;
+    const auto count = parts.bytes.size() / parts.width;
+    result.reserve(count);
+    for (std::size_t i = 0; i < count; ++i)
+      result.push_back(static_cast<C>(wide_unit(parts, i)));
+    return result;
+  }
+
   long double long_double() const {
     const auto &object = std::get<Object>(data_);
     const auto format = object.find("format"), bytes = object.find("bytes");
@@ -661,6 +784,18 @@ template <class C, class M> struct EventCodec<M C::*> {
       __builtin_memcpy(&result, &offset, sizeof(offset));
       return result;
     }
+  }
+};
+
+// The exact code units of a captured wide string (or view of one). The conversion goes by the
+// width of the code units, not by the name of the captured type: a std::wstring captured with
+// 4-byte units converts to std::u32string.
+template <class C, class Allocator>
+struct EventCodec<std::basic_string<C, std::char_traits<C>, Allocator>,
+                  std::enable_if_t<detail::wide_string_unit<C>::value>> {
+  static std::basic_string<C, std::char_traits<C>, Allocator> decode(const EventValue &value) {
+    const auto units = value.template wide_string<C>();
+    return std::basic_string<C, std::char_traits<C>, Allocator>(units.begin(), units.end());
   }
 };
 

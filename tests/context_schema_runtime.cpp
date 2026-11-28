@@ -17,6 +17,8 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
 using namespace tracer::context_engine;
@@ -446,6 +448,226 @@ void verify_context_schema_roundtrip() {
   require(text(element, "bytes") == raw(8, sizeof(int)) &&
               text(element, "alternatives") == "int i; float f",
           "union in a container lost its bytes or alternatives");
+
+  // Wide strings and views (issue #177): the code units come back exactly as stored, through
+  // the generated codec and the generated schema.
+  register_schema<generic_payload::Wide>(
+      receiver, 11, context_schema_generated::generic_texts_descriptor,
+      context_schema_generated::generic_texts_root,
+      context_schema_generated::generic_texts_state,
+      context_schema_generated::generic_texts_scope,
+      context_schema_generated::generic_texts_lineage,
+      context_schema_generated::generic_texts_roles,
+      context_schema_generated::generic_texts_role_count);
+  const generic_payload::Wide texts{};
+  std::array<std::byte, 4096> wide_text_storage{};
+  BoundedProtoWriter wide_text_writer(wide_text_storage);
+  EncodeBudget wide_text_budget;
+  require(encode_generic_payload_root(wide_text_writer, texts, wide_text_budget),
+          "wide string record payload encode failed");
+  auto wide_text_bytes = wide_text_writer.finish();
+  StateAttachmentView wide_text_attachment{11, wide_text_bytes};
+  auto wide_event = receiver.decode_event(
+      ::tracer::compat::span<const StateAttachmentView>(&wide_text_attachment, 1));
+  require(bool(wide_event), "wide string record payload decode failed");
+  const auto &wide_root = *wide_event->states[0].message();
+  const auto &wide_message =
+      reflection(wide_root)->GetMessage(wide_root, field(wide_root, "value"));
+  const auto units_of = [](const auto &string) {
+    return std::string(reinterpret_cast<const char *>(string.data()),
+                       string.size() * sizeof(string[0]));
+  };
+  // The four parts of one wide string.
+  const auto wide_part = [&](const google::protobuf::Message &holder, const char *name,
+                             const std::string &encoding, const std::string &units,
+                             std::size_t unit_bytes, std::size_t count) {
+    const auto *member = field(holder, name);
+    require(member && member->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE,
+            name);
+    const auto &part = reflection(holder)->GetMessage(holder, member);
+    require(field(part, "units")->type() == google::protobuf::FieldDescriptor::TYPE_BYTES &&
+                reflection(part)->GetString(part, field(part, "encoding")) == encoding &&
+                reflection(part)->GetUInt64(part, field(part, "unit_bytes")) == unit_bytes &&
+                reflection(part)->GetString(part, field(part, "units")) == units &&
+                reflection(part)->GetUInt64(part, field(part, "size")) == count,
+            name);
+  };
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  const std::string utf16 = "utf-16be", utf32 = "utf-32be";
+#else
+  const std::string utf16 = "utf-16le", utf32 = "utf-32le";
+#endif
+  const std::string wchar_encoding = sizeof(wchar_t) == 2 ? utf16 : utf32;
+  wide_part(wide_message, "wide", wchar_encoding, units_of(texts.wide), sizeof(wchar_t),
+            texts.wide.size());
+  wide_part(wide_message, "ascii", utf16, units_of(texts.ascii), 2, 5);
+  wide_part(wide_message, "bmp", utf16, units_of(texts.bmp), 2, texts.bmp.size());
+  // A supplementary character is two units, and the size counts units, not characters.
+  wide_part(wide_message, "supplementary", utf16, units_of(texts.supplementary), 2, 4);
+  wide_part(wide_message, "with_nul", utf16, units_of(texts.with_nul), 2, 3);
+  wide_part(wide_message, "empty", utf16, "", 2, 0);
+  wide_part(wide_message, "high_surrogate", utf16, units_of(texts.high_surrogate), 2, 2);
+  wide_part(wide_message, "low_surrogate", utf16, units_of(texts.low_surrogate), 2, 2);
+  wide_part(wide_message, "supplementary32", utf32, units_of(texts.supplementary32), 4, 3);
+  wide_part(wide_message, "invalid32", utf32, units_of(texts.invalid32), 4, 3);
+  wide_part(wide_message, "view", utf16, units_of(texts.view), 2, texts.view.size());
+  wide_part(wide_message, "wide_view", wchar_encoding,
+            std::string(reinterpret_cast<const char *>(texts.wide_view.data()),
+                        texts.wide_view.size() * sizeof(wchar_t)),
+            sizeof(wchar_t), texts.wide_view.size());
+  const auto *many = field(wide_message, "many");
+  require(reflection(wide_message)->FieldSize(wide_message, many) == 2,
+          "a vector of wide strings lost an element");
+  {
+    const auto &second = reflection(wide_message)->GetRepeatedMessage(wide_message, many, 1);
+    require(reflection(second)->GetString(second, field(second, "units")) ==
+                    units_of(texts.many[1]) &&
+                reflection(second)->GetUInt64(second, field(second, "size")) ==
+                    texts.many[1].size(),
+            "a wide string in a vector lost its units");
+  }
+  // The names a reader sees.
+  const auto message_type = [&](const char *name) {
+    return std::string(field(wide_message, name)->message_type()->name());
+  };
+  require(message_type("ascii") == message_type("bmp") &&
+              message_type("ascii") != message_type("supplementary32") &&
+              message_type("view") != message_type("ascii"),
+          "wide strings of one type share a message, other types do not");
+
+  // A limit counts the bytes of the code units, and a string over it fails the capture.
+  {
+    std::array<std::byte, 256> small_storage{};
+    CaptureLimits small;
+    small.string_bytes = 7;
+    BoundedProtoWriter small_writer(small_storage, small);
+    EncodeBudget small_budget;
+    const std::u16string eight(4, u'x'); // 8 bytes: one over the limit
+    require(!encode_value(small_writer, 1, eight, small_budget) &&
+                small_writer.status() == CaptureStatus::string_exceeded,
+            "a wide string over the string limit was captured");
+    BoundedProtoWriter fits_writer(small_storage, small);
+    const std::u16string three(3, u'x'); // 6 bytes
+    require(encode_value(fits_writer, 1, three, small_budget) &&
+                fits_writer.status() == CaptureStatus::ok,
+            "a wide string within the string limit was refused");
+    BoundedProtoWriter narrow_writer(small_storage, small);
+    const std::u32string two(2, U'x'); // 8 bytes: the limit is in bytes, not units
+    require(!encode_value(narrow_writer, 1, two, small_budget) &&
+                narrow_writer.status() == CaptureStatus::string_exceeded,
+            "the string limit counted code units, not bytes");
+  }
+
+  // Checked mode (a followed member): a string over the cap is cut at a whole code unit,
+  // the cut is noted, `size` stays the length of the source, and no byte past the cut is read.
+  struct CheckedRead {
+    static std::vector<std::size_t> &sizes() {
+      static std::vector<std::size_t> value;
+      return value;
+    }
+    static std::string &scratch() {
+      static std::string value;
+      return value;
+    }
+    static const char *copy(const void *data, std::size_t size) noexcept {
+      sizes().push_back(size);
+      scratch().assign(static_cast<const char *>(data), size);
+      return scratch().data();
+    }
+  };
+  // The parts of the message that encode_value wrote as field 1.
+  struct Written {
+    std::string encoding, units;
+    std::uint64_t unit_bytes = 0, size = 0;
+  };
+  const auto parse_written = [](std::vector<std::byte> bytes) {
+    const auto *p = reinterpret_cast<const unsigned char *>(bytes.data());
+    const auto *end = p + bytes.size();
+    const auto varint = [&] {
+      std::uint64_t value = 0;
+      for (unsigned shift = 0; p < end; shift += 7) {
+        const auto byte = *p++;
+        value |= static_cast<std::uint64_t>(byte & 0x7f) << shift;
+        if (!(byte & 0x80))
+          break;
+      }
+      return value;
+    };
+    require(p < end && *p++ == 0x0a, "the string is not field 1");
+    const auto length = varint();
+    require(p + length == end, "the string message has the wrong length");
+    Written parsed;
+    while (p < end) {
+      const auto tag = varint();
+      if ((tag & 7) == 0) {
+        auto &target = (tag >> 3) == 2 ? parsed.unit_bytes : parsed.size;
+        target = varint();
+      } else {
+        const auto n = varint();
+        auto &target = (tag >> 3) == 1 ? parsed.encoding : parsed.units;
+        target.assign(reinterpret_cast<const char *>(p), n);
+        p += n;
+      }
+    }
+    return parsed;
+  };
+  const auto checked = [&](const auto &source, std::size_t cap) {
+    std::vector<std::byte> storage(512);
+    CaptureLimits limits;
+    limits.string_bytes = cap;
+    BoundedProtoWriter writer(storage, limits);
+    EncodeBudget budget;
+    budget.string_cap = cap;
+    budget.copy = &CheckedRead::copy;
+    CheckedRead::sizes().clear();
+    const bool ok = encode_value(writer, 1, source, budget);
+    require(ok && writer.status() == CaptureStatus::ok, "a checked wide string was refused");
+    const auto bytes = writer.finish();
+    struct Result {
+      Written written;
+      bool cut;
+      std::vector<std::size_t> reads;
+    };
+    return Result{parse_written(std::vector<std::byte>(bytes.begin(), bytes.end())), budget.truncated,
+                  CheckedRead::sizes()};
+  };
+  {
+    // Five units of UTF-16, the last two a surrogate pair: "ab" + U+1F600 + "c" is 5 units.
+    const std::u16string source = std::u16string(u"ab") + u"\U0001F600" + u"c";
+    const auto whole = checked(source, 100);
+    require(!whole.cut && whole.written.units == units_of(source) && whole.written.size == 5 &&
+                whole.written.unit_bytes == 2,
+            "a checked string within the cap was changed");
+    // 6 bytes: "ab" and the high surrogate; the cap falls between the two halves of the pair.
+    const auto between = checked(source, 6);
+    require(between.cut && between.written.size == 5 &&
+                between.written.units == units_of(source).substr(0, 6) &&
+                between.reads == std::vector<std::size_t>{6},
+            "a cut between the halves of a pair keeps whole units and reads nothing more");
+    // 7 bytes: the cap falls in the middle of the code unit that follows.
+    const auto inside = checked(source, 7);
+    require(inside.cut && inside.written.size == 5 &&
+                inside.written.units == units_of(source).substr(0, 6) &&
+                inside.reads == std::vector<std::size_t>{6},
+            "a cut inside a code unit keeps whole units and reads nothing more");
+    const auto tiny = checked(source, 1);
+    require(tiny.cut && tiny.written.units.empty() && tiny.written.size == 5 &&
+                tiny.reads.size() <= 1 && (tiny.reads.empty() || tiny.reads[0] == 0),
+            "a cap below one code unit keeps no bytes");
+    const std::u32string source32 = U"a\U0001F600bc";
+    const auto cut32 = checked(source32, 10);
+    require(cut32.cut && cut32.written.size == 4 && cut32.written.unit_bytes == 4 &&
+                cut32.written.units == units_of(source32).substr(0, 8) &&
+                cut32.reads == std::vector<std::size_t>{8},
+            "a cut in a UTF-32 string keeps whole units and reads nothing more");
+    const auto view_cut = checked(std::u16string_view(source), 7);
+    require(view_cut.cut && view_cut.written.units == units_of(source).substr(0, 6) &&
+                view_cut.written.size == 5 && view_cut.reads == std::vector<std::size_t>{6},
+            "a cut in a view keeps whole units");
+    const auto exact = checked(source, 10);
+    require(!exact.cut && exact.written.units == units_of(source),
+            "a string that fills the cap exactly is not cut");
+  }
 
   demo::RequestState request;
   request.request_id = "request-42";

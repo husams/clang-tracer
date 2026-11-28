@@ -57,7 +57,8 @@ enum class SchemaKind : std::uint8_t {
   set,
   unordered_set,
   unordered_map,
-  // Raw bytes: a union's object representation, a long double's value bytes.
+  // Raw bytes: a union's object representation, a long double's value bytes, the code
+  // units of a wide string.
   bytes
 };
 enum class CapturePathSelector : std::uint8_t {
@@ -183,6 +184,10 @@ enum class CodecAccess { public_members, snapshot_members };
 // a record is a finite graph: the inner occurrence refers back to the outer one
 // (SchemaField::recursive) and names the same descriptor message.
 enum class SchemaRecursion { reject, allow };
+// Whether a std::basic_string_view member is captured where the access policy would not
+// admit it. A value snapshot is encoded while the call is live, so the view's storage is
+// still there; a retained payload outlives it and rejects the view.
+enum class SchemaBorrowedViews { reject, allow };
 
 // The members one generated capture unit leaves out, with the reason. The schema
 // builder fills it; the codec generator and the type check read it, so the
@@ -212,7 +217,8 @@ SchemaResult build_payload_schema(clang::ASTContext &, clang::QualType payload,
                                   StateFamilyKey, SchemaLimits = {},
                                   CodecAccess = CodecAccess::public_members,
                                   const SnapshotFieldSelection & = {},
-                                  SchemaRecursion = SchemaRecursion::reject);
+                                  SchemaRecursion = SchemaRecursion::reject,
+                                  SchemaBorrowedViews = SchemaBorrowedViews::reject);
 // Emits owner-side Codec<T> specializations from declarations. The caller
 // appends this source to the checked owner compilation unit; no user mappings.
 CodecSourceResult render_state_codec_source(const clang::CXXRecordDecl &);
@@ -248,7 +254,8 @@ CodecSourceResult render_payload_codec_source(clang::ASTContext &,
                                               clang::QualType payload,
                                               CodecAccess = CodecAccess::public_members,
                                               const SnapshotFieldSelection & = {},
-                                              SchemaRecursion = SchemaRecursion::reject);
+                                              SchemaRecursion = SchemaRecursion::reject,
+                                              SchemaBorrowedViews = SchemaBorrowedViews::reject);
 // Resolves a dotted logical field path independently against each immutable
 // revision. Missing paths remain explicit; renamed fields are never inferred.
 std::vector<RevisionField>

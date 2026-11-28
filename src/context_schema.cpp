@@ -160,6 +160,48 @@ SchemaField snapshot_scalar(std::string name, std::uint32_t number,
   return field;
 }
 
+// How a string of this character type is captured: `char` as a plain string, the other
+// character types the codec knows as a record of code units, anything else not at all.
+enum class StringUnit { unsupported, narrow, wide };
+
+StringUnit string_unit(clang::QualType character) {
+  if (character.isNull())
+    return StringUnit::unsupported;
+  const auto *builtin = character.getCanonicalType()->getAs<clang::BuiltinType>();
+  if (!builtin)
+    return StringUnit::unsupported;
+  switch (builtin->getKind()) {
+  case clang::BuiltinType::Char_S:
+  case clang::BuiltinType::Char_U:
+    return StringUnit::narrow;
+  case clang::BuiltinType::WChar_S:
+  case clang::BuiltinType::WChar_U:
+  case clang::BuiltinType::Char16:
+  case clang::BuiltinType::Char32:
+    return StringUnit::wide;
+  default:
+    return StringUnit::unsupported;
+  }
+}
+
+// The name a reader sees for a captured wide string or view.
+std::string wide_string_spelling(clang::QualType character, bool view) {
+  const auto kind = character.getCanonicalType()->castAs<clang::BuiltinType>()->getKind();
+  const char *name = kind == clang::BuiltinType::Char16   ? "std::u16string"
+                     : kind == clang::BuiltinType::Char32 ? "std::u32string"
+                                                          : "std::wstring";
+  return view ? std::string(name) + "_view" : std::string(name);
+}
+
+bool wide_string_field(const SchemaField &field) {
+  if (field.kind != SchemaKind::message || !field.message)
+    return false;
+  const auto &name = field.message->cpp_type;
+  return name == "std::wstring" || name == "std::u16string" || name == "std::u32string" ||
+         name == "std::wstring_view" || name == "std::u16string_view" ||
+         name == "std::u32string_view";
+}
+
 // The spelling a union's snapshot message is keyed by, and of an unnamed record among a
 // union's members. An unnamed record has no name, and the source location Clang prints for
 // it differs between a header and a prepared adapter.
@@ -242,9 +284,11 @@ struct Builder {
   bool hard_error = false;
   bool snapshot = false;
   // A payload is copied out once, so it may hold values that a retained state may not:
-  // unions, member pointers, std::nullptr_t and long double.
+  // unions, member pointers, std::nullptr_t, long double and wide strings.
   bool payload = false;
   bool recursion = false;
+  // A std::basic_string_view is admitted without the snapshot access policy.
+  bool borrowed_views = false;
   const SnapshotFieldSelection *selection = nullptr;
   // Plan mode only: a standard record is walked as it always was, so that its
   // reason is the one the all-or-nothing capture reports.
@@ -499,6 +543,45 @@ struct Builder {
       return r->getQualifiedNameAsString();
     }
     return canonical(t);
+  }
+
+  // A type as an error text spells it.
+  static std::string spelling(clang::QualType type) {
+    return type.isNull() ? std::string("?") : without_std_inline_namespace(canonical(type));
+  }
+
+  static std::string unsupported_character(clang::QualType character, const std::string &name) {
+    return "unsupported string character type '" + spelling(character) +
+           "' (char, wchar_t, char16_t and char32_t are captured): " + name;
+  }
+
+  // The field of a string or a view whose traits and allocator are already checked: a plain
+  // string for `char`, a record of code units for the wide character types.
+  SchemaField string_field(SchemaField out, clang::QualType character, bool view,
+                           const std::string &name) {
+    const auto unit = string_unit(character);
+    if (unit == StringUnit::unsupported) {
+      error = unsupported_character(character, name);
+      return out;
+    }
+    if (unit == StringUnit::narrow) {
+      out.kind = SchemaKind::string;
+      return out;
+    }
+    if (!payload) {
+      error = "wide string state member is unsupported: " + name;
+      return out;
+    }
+    // The code units as stored, with the width and byte order that name them. Matches
+    // Codec<std::basic_string<C>> and Codec<std::basic_string_view<C>>.
+    auto text = parts(wide_string_spelling(character, view));
+    text->fields.push_back(snapshot_scalar("encoding", 1, SchemaKind::string, 0));
+    text->fields.push_back(snapshot_scalar("unit_bytes", 2, SchemaKind::unsigned_integer, 64));
+    text->fields.push_back(snapshot_scalar("units", 3, SchemaKind::bytes, 0));
+    text->fields.push_back(snapshot_scalar("size", 4, SchemaKind::unsigned_integer, 64));
+    out.kind = SchemaKind::message;
+    out.message = std::move(text);
+    return out;
   }
 
   SchemaField describe(clang::QualType t, const std::string &name,
@@ -768,36 +851,44 @@ struct Builder {
       return out;
     }
     if (tn == "std::basic_string_view") {
-      if (!snapshot) {
+      if (!snapshot && !borrowed_views) {
         error = "unsupported shared state member " + name +
                 ": std::string_view refers to borrowed storage";
         return out;
       }
-      const auto character = arg(s, 0);
       const auto *traits = spec(arg(s, 1));
-      if (character.isNull() || !character->isCharType() || !traits ||
-          template_name(traits) != "std::char_traits" ||
+      if (!traits || template_name(traits) != "std::char_traits" ||
           !system_default_specialization(traits)) {
-        error = "unsupported string_view specialization: " + name;
+        error = "unsupported string_view traits (only std::char_traits is captured): " + name;
         return out;
       }
-      out.kind = SchemaKind::string;
-      return out;
+      return string_field(std::move(out), arg(s, 0), true, name);
     }
     if (tn == "std::basic_string") {
-      const auto traits = spec(arg(s, 1));
-      const auto allocator = spec(arg(s, 2));
-      if (!system_default_specialization(s) ||
-          s->getTemplateArgs().size() != 3 || !traits ||
-          template_name(traits) != "std::char_traits" ||
-          !system_default_specialization(traits) || !allocator ||
-          template_name(allocator) != "std::allocator" ||
-          !system_default_specialization(allocator)) {
+      if (s->getTemplateArgs().size() != 3) {
         error = "unsupported string specialization: " + name;
         return out;
       }
-      out.kind = SchemaKind::string;
-      return out;
+      const auto character = arg(s, 0);
+      if (string_unit(character) == StringUnit::unsupported) {
+        error = unsupported_character(character, name);
+        return out;
+      }
+      const auto *traits = spec(arg(s, 1));
+      if (!traits || template_name(traits) != "std::char_traits" ||
+          !system_default_specialization(traits)) {
+        error = "unsupported string traits '" + spelling(arg(s, 1)) +
+                "' (only std::char_traits is captured): " + name;
+        return out;
+      }
+      const auto *allocator = spec(arg(s, 2));
+      if (!allocator || template_name(allocator) != "std::allocator" ||
+          !system_default_specialization(allocator)) {
+        error = "unsupported string allocator '" + spelling(arg(s, 2)) +
+                "' (only std::allocator is captured): " + name;
+        return out;
+      }
+      return string_field(std::move(out), character, false, name);
     }
     if (s) {
       const auto a = arg(s, 0), b = arg(s, 1);
@@ -864,7 +955,9 @@ struct Builder {
         if (!error.empty()) {
           return out;
         }
-        if (tn == "std::unordered_set" && element.kind == SchemaKind::message) {
+        // The hash of a standard string is the standard one.
+        if (tn == "std::unordered_set" && element.kind == SchemaKind::message &&
+            !wide_string_field(element)) {
           error = "unordered_set custom element hash is unsupported: " + name;
           return out;
         }
@@ -1944,7 +2037,8 @@ CodecSourceResult render_snapshot_member_accessors(
 CodecSourceResult render_payload_codec_source(clang::ASTContext &ast,
                                               clang::QualType payload,
                                               CodecAccess access_policy, const SnapshotFieldSelection &selection,
-                                              SchemaRecursion recursion) {
+                                              SchemaRecursion recursion,
+                                              SchemaBorrowedViews borrowed_views) {
   CodecSourceResult result;
   const auto type = payload.getCanonicalType().getAsString();
   if (type.empty()) {
@@ -1958,6 +2052,7 @@ CodecSourceResult render_payload_codec_source(clang::ASTContext &ast,
   validator.snapshot = access_policy == CodecAccess::snapshot_members;
   validator.payload = true;
   validator.recursion = recursion == SchemaRecursion::allow;
+  validator.borrowed_views = borrowed_views == SchemaBorrowedViews::allow;
   validator.selection = &selection;
   (void)validator.describe(payload, "value", 1, 0);
   if (!validator.error.empty()) {
@@ -2186,7 +2281,8 @@ SchemaResult build_payload_schema_impl(clang::ASTContext &ast,
                                        StateFamilyKey family,
                                        SchemaLimits limits,
                                        CodecAccess access_policy, const SnapshotFieldSelection &selection,
-                                       SchemaRecursion recursion) {
+                                       SchemaRecursion recursion,
+                                       SchemaBorrowedViews borrowed_views) {
   SchemaResult result;
   const auto payload_type = canonical_with_template_arguments(payload);
   if (payload.isNull() || payload_type.empty()) {
@@ -2213,6 +2309,7 @@ SchemaResult build_payload_schema_impl(clang::ASTContext &ast,
   b.snapshot = access_policy == CodecAccess::snapshot_members;
   b.payload = true;
   b.recursion = recursion == SchemaRecursion::allow;
+  b.borrowed_views = borrowed_views == SchemaBorrowedViews::allow;
   b.selection = &selection;
   auto *file = b.files.add_file();
   file->set_name("state_schema.proto");
@@ -2282,9 +2379,10 @@ SchemaResult build_payload_schema(clang::ASTContext &ast,
                                   clang::QualType payload,
                                   StateFamilyKey family, SchemaLimits limits,
                                   CodecAccess access_policy, const SnapshotFieldSelection &selection,
-                                  SchemaRecursion recursion) {
+                                  SchemaRecursion recursion,
+                                  SchemaBorrowedViews borrowed_views) {
   return build_payload_schema_impl(ast, payload, std::move(family), limits,
-                                   access_policy, selection, recursion);
+                                   access_policy, selection, recursion, borrowed_views);
 }
 
 const std::string *CapturePlan::reason(const clang::FieldDecl &field) const {

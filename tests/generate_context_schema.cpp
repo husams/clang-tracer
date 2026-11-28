@@ -265,15 +265,22 @@ int main(int argc, char **argv) {
       family.source_lineage_id[0] = lineage;
       family.cpp_state_type = canonical(payload);
       family.cpp_scope_type = "generic_payload::Scope";
+      // A value snapshot is encoded while the call is live, so a view is admitted.
       auto schema = tracer::context_engine::build_payload_schema(
-          generic_ast->getASTContext(), payload, std::move(family));
+          generic_ast->getASTContext(), payload, std::move(family), {},
+          tracer::context_engine::CodecAccess::public_members, {},
+          tracer::context_engine::SchemaRecursion::reject,
+          tracer::context_engine::SchemaBorrowedViews::allow);
       if (!schema)
         throw std::runtime_error(
             std::string("generic payload schema generation failed: ") +
             schema.error);
       emit_schema(out, prefix, *schema.record);
       auto codec = tracer::context_engine::render_payload_codec_source(
-          generic_ast->getASTContext(), payload);
+          generic_ast->getASTContext(), payload,
+          tracer::context_engine::CodecAccess::public_members, {},
+          tracer::context_engine::SchemaRecursion::reject,
+          tracer::context_engine::SchemaBorrowedViews::allow);
       if (!codec)
         throw std::runtime_error(
             std::string("generic payload codec generation failed: ") +
@@ -311,6 +318,13 @@ int main(int argc, char **argv) {
     if (!abi_alias.alias)
       throw std::runtime_error("generic scalar record alias missing");
     emit_payload("generic_scalars", abi_alias.alias->getUnderlyingType(), 0x48);
+    FoundAlias texts_alias;
+    texts_alias.wanted = "Texts";
+    texts_alias.TraverseDecl(
+        generic_ast->getASTContext().getTranslationUnitDecl());
+    if (!texts_alias.alias)
+      throw std::runtime_error("generic wide string record alias missing");
+    emit_payload("generic_texts", texts_alias.alias->getUnderlyingType(), 0x49);
     out << "}\n";
     for (const auto &codec : codecs)
       out << codec << "\n";
