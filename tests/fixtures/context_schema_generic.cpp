@@ -1,5 +1,15 @@
+#include <any>
+#include <atomic>
+#include <bitset>
+#include <chrono>
+#include <complex>
 #include <cstddef>
+#include <exception>
+#include <functional>
+#include <stdexcept>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 namespace generic_payload {
@@ -46,4 +56,48 @@ struct Scalars {
   std::vector<Number> numbers{Number{8}};
 };
 using Abi = Scalars;
+
+// Value types of the standard library that are read through their public interface
+// (issue #176).
+struct OwnCategory final : std::error_category {
+  const char *name() const noexcept override { return "own"; }
+  std::string message(int) const override { return "own"; }
+};
+inline const OwnCategory own_category{};
+enum class Mode { off, on };
+struct Standard {
+  int target = 5;
+  std::chrono::milliseconds elapsed{-1500};
+  std::chrono::duration<double, std::ratio<60>> minutes{2.5};
+  std::chrono::system_clock::time_point wall{std::chrono::seconds(100)};
+  std::chrono::steady_clock::time_point steady{std::chrono::nanoseconds(7)};
+  std::complex<double> z{1.0, -2.0};
+  std::bitset<16> flags{5};
+  std::bitset<130> many;
+  std::atomic<int> counter{5};
+  std::atomic<bool> ready{true};
+  std::atomic<Mode> mode{Mode::on};
+  std::atomic<int *> current{&target};
+  std::reference_wrapper<int> ref{target};
+  std::function<int(int)> callback{[](int v) { return v; }};
+  std::function<void()> nothing;
+  std::error_code error{std::make_error_code(std::errc::invalid_argument)};
+  std::error_code system{5, std::system_category()};
+  std::error_code own{7, own_category};
+  std::error_condition condition{std::errc::timed_out};
+  std::exception_ptr no_failure;
+  std::exception_ptr failure{std::make_exception_ptr(std::runtime_error("boom"))};
+  std::thread::id nobody;
+  std::thread::id owner{std::this_thread::get_id()};
+  // One std::any: the receiver of shared-context payloads admits a message that has
+  // optional fields at one place of a payload only.
+  std::any real{1.5};
+  std::vector<std::chrono::seconds> history{std::chrono::seconds(1), std::chrono::seconds(-2)};
+  Standard() {
+    many.set(0);
+    many.set(64);
+    many.set(129);
+  }
+};
+using Std = Standard;
 } // namespace generic_payload

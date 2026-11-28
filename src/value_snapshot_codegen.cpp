@@ -116,6 +116,10 @@ std::string codec_type_problem(clang::QualType type,
   // A union is captured as its bytes; no member of it is read.
   if (record->isUnion())
     return {};
+  // A standard value type is read through its adapter: neither its members nor its
+  // template arguments (the type a std::reference_wrapper refers to) are read.
+  if (context_engine::has_standard_value_adapter(object))
+    return {};
   // The any codec reads the active payload through the public interface.
   if (record->isInStdNamespace() && record->getName() == "any")
     return {};

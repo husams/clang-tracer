@@ -2821,6 +2821,33 @@ A volatile scalar member is loaded once, as its declared type, and captured as
 that type. A volatile member of class type is left out with that reason, like
 any other member that cannot be captured.
 
+Value types of the standard library are read through their public interface,
+never through their private members. Both capture routes store them the same
+way, as a member of a record, inside a container or `std::optional`, and as an
+argument or result that is itself such a value:
+
+| Type | Captured as | Typed read |
+| --- | --- | --- |
+| `std::chrono::duration<Rep, Period>` | `count` in the representation `Rep`, and the period as `period_num` / `period_den` seconds. `Rep` must be an arithmetic type. | `as<D>()` for the same period; another period throws, so that a conversion is a `duration_cast` you write. |
+| `std::chrono::time_point<Clock, Duration>` | `clock` (`std::chrono::system_clock`, `std::chrono::steady_clock`, or the type of the clock) and `time_since_epoch`, a duration. A steady-clock value is not a date. | `as<TP>()` for the same duration; the clock is not compared. |
+| `std::complex<T>` | `real` and `imag`. | `as<std::complex<T>>()` |
+| `std::bitset<N>` | `size` (N) and `bytes`: every bit, bit i in bit `i % 8` of byte `i / 8`. A set of at most 64 bits also has `value`, the number. | `as<std::bitset<N>>()` |
+| `std::atomic<T>` | The value one relaxed load returns, as `T`: an integer, `bool`, enumeration, `float`, `double` or pointer (its address) whose load is lock-free. The members beside it are read without synchronisation, so the record is not one consistent state. | `as<T>()` |
+| `std::reference_wrapper<T>` | The address of the object it refers to. | `as<std::uint64_t>()` |
+| `std::function<Sig>` | `empty`, `signature` (`int (int)`) and `target_type`, which is `unavailable` when a target is stored: neither the target nor the wrapper's manager is called. | None. |
+| `std::error_code`, `std::error_condition` | `value`, `category` (`generic` or `system` for the categories of the library, `unknown` for any other) and `category_address`, which identifies the category inside the target process. `name()` and `message()` are virtual functions of the program and are not called. | None. |
+| `std::exception_ptr` | `null`. The exception is not rethrown or read. | None. |
+| `std::thread::id` | `bytes` (the object representation, which two ids of one session can be compared by) and `is_thread` (false for an id that names no thread). It is not the thread id of the operating system. | None. |
+| `std::filesystem::path` | Its native string, byte for byte. | `as<std::string>()` |
+| `std::any` | `kind` and one value: `int_value`, `bool_value`, `string_value`, or for the other arithmetic types (`kind` is `double`, `float`, `long`, `unsigned long long`, `char`, ...) `float_value`, `signed_value` or `unsigned_value`. A payload of any other type is not copied: `kind` is `opaque` and `type_name` names its type. An empty one has the kind `empty`. | None. |
+
+A `std::atomic` whose load is not lock-free (a struct of three words, for
+example) would take a lock of the target, so it is left out with that reason.
+A `std::mutex`, `std::condition_variable`, stream, `std::thread` and
+`std::future` hold no value to copy: each is left out by name, the record is
+`PARTIAL`, and no lock is taken. Shared-context state (`State<T>`) does not
+admit these types.
+
 There is a 4-KiB payload limit per value, a 16-KiB thread-local capture arena,
 and bounded schema/item/depth limits. Missing, unsupported, truncated, malformed
 or over-budget snapshots throw; a partial snapshot never pretends to hold the

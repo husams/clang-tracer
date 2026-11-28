@@ -8,7 +8,7 @@ fixture call every function once, so every count below is exact. Each probe is i
 and every record is checked on it.
 
 Checked here (what a partial snapshot is has tests/repl_partial_capture.py):
-  * a member that is a std::thread::id, std::error_code or std::exception_ptr (also one nested
+  * a member that is a std::thread, std::condition_variable or std::mutex (also one nested
     two records deep) or an unnamed struct (also `struct { ... } a, b[2];`, which the prepared
     adapter keeps in layout) is reported with its reason, on the direct route (--include) and
     the prepared route (%probe prepare); the sibling is captured whole, the result is 1, each
@@ -42,39 +42,30 @@ FIXTURES = ("repl_capture_install.hpp", "repl_capture_install.cpp", "repl_captur
 HEADER = "repl_capture_install.hpp"
 NOT_COMPILED = "the generated capture code did not compile"
 
-RECORDS = ("ThreadId", "ErrorCode", "ExceptionPtr", "ExceptionPtr", "Nested", "AnonStruct",
-           "AnonGroup")
+RECORDS = ("Worker", "Condition", "Lock", "Lock", "Nested", "AnonStruct", "AnonGroup")
 STANDARD_REASON = "unsupported standard type: "
 UNNAMED_REASON = "unnamed record type cannot be captured automatically"
 # The argument records of use_all in order, and what each snapshot reports on a route: UNSUPPORTED
 # with a detail, or PARTIAL with the members left out ((name, reason, number, the record that
-# declares it)) and the members captured (field number to value). The direct route reads public
-# members only, so it names the pointer a record keeps where the prepared route names the type.
-THREAD_ID = ("ThreadId", "PARTIAL",
-             [("id", STANDARD_REASON + "std::thread::id", 1, "capi::ThreadId")], {2: 5})
+# declares it)) and the members captured (field number to value). A record whose only member is
+# left out captures nothing and is UNSUPPORTED with the reason of that member.
+WORKER = ("Worker", "PARTIAL",
+          [("worker", STANDARD_REASON + "std::thread", 1, "capi::Worker")], {2: 5})
+CONDITION = ("Condition", "UNSUPPORTED", STANDARD_REASON + "std::condition_variable")
+LOCK = ("Lock", "UNSUPPORTED", STANDARD_REASON + "std::mutex")
 NESTED = ("Nested", "PARTIAL",
-          [("id", STANDARD_REASON + "std::thread::id", 1, "capi::Middle")], {1: 1})
+          [("worker", STANDARD_REASON + "std::thread", 1, "capi::Middle")], {1: 1})
 ANON_STRUCT = ("AnonStruct", "PARTIAL", [("inner", UNNAMED_REASON, 1, "capi::AnonStruct")], {2: 3})
 EXPECTED = {
     "direct": (
-        THREAD_ID,
-        ("ErrorCode", "UNSUPPORTED", "unsupported pointer/reference field: _M_cat"),
-        ("ExceptionPtr", "UNSUPPORTED", "unsupported pointer/reference field: _M_exception_object"),
-        ("ExceptionPtr", "UNSUPPORTED", "unsupported pointer/reference field: _M_exception_object"),
-        NESTED,
-        ANON_STRUCT,
+        WORKER, CONDITION, LOCK, LOCK, NESTED, ANON_STRUCT,
         ("AnonGroup", "PARTIAL",
          [("a", UNNAMED_REASON, 1, "capi::AnonGroup"),
           ("b", "unsupported field type 'capi::AnonGroup::(unnamed)[2]': b", 2, "capi::AnonGroup")],
          {3: 9}),
     ),
     "prepared": (
-        THREAD_ID,
-        ("ErrorCode", "UNSUPPORTED", STANDARD_REASON + "std::error_code"),
-        ("ExceptionPtr", "UNSUPPORTED", STANDARD_REASON + "std::__exception_ptr::exception_ptr"),
-        ("ExceptionPtr", "UNSUPPORTED", STANDARD_REASON + "std::__exception_ptr::exception_ptr"),
-        NESTED,
-        ANON_STRUCT,
+        WORKER, CONDITION, LOCK, LOCK, NESTED, ANON_STRUCT,
         ("AnonGroup", "PARTIAL",
          [("a", UNNAMED_REASON, 1, "capi::AnonGroup"), ("b", UNNAMED_REASON, 2, "capi::AnonGroup")],
          {3: 9}),
@@ -83,11 +74,11 @@ EXPECTED = {
 # Without partial capture, which a failed capture falls back to, a record that has a member left
 # out is not captured at all, on either route.
 WHOLE_RECORD = (
-    "unsupported standard type: std::thread::id",
-    "unsupported pointer/reference field: _M_cat",
-    "unsupported pointer/reference field: _M_exception_object",
-    "unsupported pointer/reference field: _M_exception_object",
-    "unsupported standard type: std::thread::id",
+    STANDARD_REASON + "std::thread",
+    STANDARD_REASON + "std::condition_variable",
+    STANDARD_REASON + "std::mutex",
+    STANDARD_REASON + "std::mutex",
+    STANDARD_REASON + "std::thread",
     UNNAMED_REASON,
     UNNAMED_REASON,
 )
@@ -180,8 +171,8 @@ class Prepared(Route):
                                    "--prepared-mode", "require")[0]
 
 
-ALL_SELECTOR = ("capi::use_all(const capi::ThreadId &, const capi::ErrorCode &, "
-                "const capi::ExceptionPtr &, const capi::ExceptionPtr &, const capi::Nested &, "
+ALL_SELECTOR = ("capi::use_all(const capi::Worker &, const capi::Condition &, "
+                "const capi::Lock &, const capi::Lock &, const capi::Nested &, "
                 "const capi::AnonStruct &, const capi::AnonGroup &, const capi::Sibling &)")
 
 
@@ -216,7 +207,7 @@ def check_record(argument, expected):
                 for entry in snapshot["unavailable"]]
     assert left_out == omitted, (record, snapshot["unavailable"])
     for entry in snapshot["unavailable"]:
-        assert entry["cppType"] and (entry["cppType"] == "std::thread::id" or
+        assert entry["cppType"] and (entry["cppType"] == "std::thread" or
                                      "(unnamed" in entry["cppType"]), entry
     members = {number: zigzag(value) for number, value in
                varints(varints(base64.b64decode(snapshot["payload"]))[0][1])

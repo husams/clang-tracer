@@ -311,6 +311,13 @@ int main(int argc, char **argv) {
     if (!abi_alias.alias)
       throw std::runtime_error("generic scalar record alias missing");
     emit_payload("generic_scalars", abi_alias.alias->getUnderlyingType(), 0x48);
+    FoundAlias standard_alias;
+    standard_alias.wanted = "Std";
+    standard_alias.TraverseDecl(
+        generic_ast->getASTContext().getTranslationUnitDecl());
+    if (!standard_alias.alias)
+      throw std::runtime_error("generic standard value record alias missing");
+    emit_payload("generic_standard", standard_alias.alias->getUnderlyingType(), 0x49);
     out << "}\n";
     for (const auto &codec : codecs)
       out << codec << "\n";
