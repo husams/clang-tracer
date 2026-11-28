@@ -1,5 +1,8 @@
 #include <algorithm>
+#include <bitset>
+#include <chrono>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -1196,8 +1199,86 @@ void wide_string_values() {
           "a wide string survives the snapshot decoder");
 }
 
+// Value types of the standard library captured as a few named parts (issue #176): a typed
+// read rebuilds a duration, a time point, a complex number and a bitset from them.
+void standard_values() {
+  const auto record = [](EventValue::Object fields, std::string type = {}) {
+    return EventValue{std::move(fields), std::move(type)};
+  };
+  const auto duration = [&](EventValue count, std::int64_t num, std::int64_t den) {
+    return record({{"count", std::move(count)},
+                   {"period_num", EventValue{num}},
+                   {"period_den", EventValue{den}}});
+  };
+  using namespace std::chrono;
+  const auto elapsed = duration(EventValue{std::int64_t(-1500)}, 1, 1000);
+  require(elapsed.as<milliseconds>() == milliseconds(-1500),
+          "a duration keeps its count and its sign");
+  rejects<std::invalid_argument>([&] { (void)elapsed.as<seconds>(); },
+                                 "a duration of another period is refused");
+  rejects<std::invalid_argument>([&] { (void)elapsed.as<microseconds>(); },
+                                 "a duration is not converted to a finer period");
+  using Minutes = std::chrono::duration<double, std::ratio<60>>;
+  require(duration(EventValue{2.5}, 60, 1).as<Minutes>() == Minutes(2.5),
+          "a duration keeps a floating-point count and its period");
+  rejects<std::out_of_range>(
+      [&] {
+        (void)duration(EventValue{std::int64_t(1) << 40}, 1, 1)
+            .as<std::chrono::duration<int>>();
+      },
+      "a count outside the representation is refused");
+  rejects<std::out_of_range>([&] { (void)record({}).as<milliseconds>(); },
+                             "a record without a period is not a duration");
+
+  const auto wall = record({{"clock", EventValue{std::string("std::chrono::system_clock")}},
+                            {"time_since_epoch",
+                             duration(EventValue{std::int64_t(100)},
+                                      system_clock::duration::period::num,
+                                      system_clock::duration::period::den)}});
+  require(wall.as<system_clock::time_point>() ==
+              system_clock::time_point(system_clock::duration(100)) &&
+              wall.field("clock").as<std::string>() == "std::chrono::system_clock",
+          "a time point keeps its clock and the time since its epoch");
+  rejects<std::invalid_argument>(
+      [&] { (void)wall.as<time_point<system_clock, seconds>>(); },
+      "a time point of another period is refused");
+
+  const auto z = record({{"real", EventValue{1.0}}, {"imag", EventValue{-2.0}}});
+  require(z.as<std::complex<double>>() == std::complex<double>(1.0, -2.0) &&
+              z.as<std::complex<float>>() == std::complex<float>(1.0f, -2.0f),
+          "a complex number keeps both parts");
+
+  const auto bits = [&](std::uint64_t size, std::string bytes) {
+    return record({{"size", EventValue{size}}, {"bytes", EventValue{std::move(bytes)}}});
+  };
+  require(bits(16, std::string("\x05\x00", 2)).as<std::bitset<16>>() == std::bitset<16>(5),
+          "a bitset keeps its leading zeroes");
+  std::bitset<130> many;
+  many.set(0);
+  many.set(64);
+  many.set(129);
+  std::string many_bytes(17, '\0');
+  many_bytes[0] = 1;
+  many_bytes[8] = 1;
+  many_bytes[16] = 2;
+  require(bits(130, many_bytes).as<std::bitset<130>>() == many,
+          "a bitset wider than 64 bits keeps every bit");
+  rejects<std::invalid_argument>(
+      [&] { (void)bits(16, std::string("\x05\x00", 2)).as<std::bitset<8>>(); },
+      "a bitset of another size is refused");
+  rejects<std::invalid_argument>([&] { (void)bits(16, "\x05").as<std::bitset<16>>(); },
+                                 "a bitset with missing bytes is refused");
+  // A record with a mapping of its own is never taken for one of these types.
+  static_assert(!detail::is_duration<PartialGuarded>::value &&
+                    !detail::is_complex<std::vector<double>>::value &&
+                    !detail::is_bitset<std::vector<bool>>::value &&
+                    !detail::is_time_point<milliseconds>::value,
+                "structural codecs are too eager");
+}
+
 int main() {
   try {
+    standard_values();
     partial_values();
     native_values();
     callback_error_events();

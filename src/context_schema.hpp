@@ -256,6 +256,12 @@ CodecSourceResult render_payload_codec_source(clang::ASTContext &,
                                               const SnapshotFieldSelection & = {},
                                               SchemaRecursion = SchemaRecursion::reject,
                                               SchemaBorrowedViews = SchemaBorrowedViews::reject);
+// True for a value type of the standard library that a payload captures through an adapter
+// instead of through its members: std::chrono::duration and time_point, std::complex,
+// std::bitset, std::atomic, std::reference_wrapper, std::function, std::error_code,
+// std::error_condition, std::exception_ptr, std::thread::id and std::filesystem::path. The
+// schema builder decides whether one value of it can be captured.
+bool has_standard_value_adapter(clang::QualType type);
 // Resolves a dotted logical field path independently against each immutable
 // revision. Missing paths remain explicit; renamed fields are never inferred.
 std::vector<RevisionField>

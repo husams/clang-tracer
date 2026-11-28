@@ -436,12 +436,14 @@ struct RecursiveState : tracer::shared_state<Scope> { std::vector<TreeNode> node
       "recursive-codecs-fixture.cc");
   if (!codecs_ast || codecs_ast->getDiagnostics().hasErrorOccurred())
     throw std::runtime_error("codecs of records that contain each other did not compile");
-  // A standard-library record is not captured through its private layout, and
-  // shared context state stays a tree.
+  // A standard-library record is not captured through its private layout: a path is its
+  // native string, not the components it caches, which are paths again. Shared context
+  // state stays a tree.
   const auto path = build_payload_schema(context, type("WithPath"), family("WithPath"), {},
                                          CodecAccess::snapshot_members, {}, SchemaRecursion::allow);
-  if (path || path.error != rejected_text + "std::filesystem::path::_Cmpt")
-    throw std::runtime_error("std::filesystem::path was captured through its components: " +
+  if (!path || path.record->root->fields[0].message->fields.size() != 1 ||
+      path.record->root->fields[0].message->fields[0].kind != SchemaKind::string)
+    throw std::runtime_error("std::filesystem::path is not captured as its native string: " +
                              path.error);
   StateFamilyKey state_family;
   state_family.source_lineage_id[0] = 0x18;
@@ -450,6 +452,298 @@ struct RecursiveState : tracer::shared_state<Scope> { std::vector<TreeNode> node
   const auto state = build_state_schema(context, *record("RecursiveState"), state_family);
   if (state || state.error != rejected_text + "recursive_fixture::TreeNode")
     throw std::runtime_error("recursive shared state was admitted: " + state.error);
+}
+} // namespace
+
+namespace {
+// Value types of the standard library (issue #176): each is described as the parts its
+// adapter reads through the public interface, on both capture routes, and the generated
+// codec compiles against the headers of the toolchain.
+void verify_standard_value_schema(const std::vector<std::string> &arguments) {
+  const std::string source = R"cpp(
+#include <any>
+#include <atomic>
+#include <bitset>
+#include <chrono>
+#include <complex>
+#include <condition_variable>
+#include <exception>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <system_error>
+#include <thread>
+#include <vector>
+#include "tracer/context.hpp"
+namespace std_values {
+struct Scope {};
+struct Key { int a = 1; };
+struct Wide { long a = 1, b = 2, c = 3; };
+enum class Kind { off, on };
+struct All {
+  std::chrono::milliseconds elapsed{1500};
+  std::chrono::duration<double, std::ratio<60>> minutes{2.5};
+  std::chrono::system_clock::time_point wall;
+  std::chrono::steady_clock::time_point steady;
+  std::complex<double> z;
+  std::complex<long double> wide_z;
+  std::bitset<16> flags;
+  std::bitset<130> many;
+  std::atomic<int> counter{5};
+  std::atomic<bool> ready{true};
+  std::atomic<Kind> kind{Kind::on};
+  std::atomic<Key *> current{nullptr};
+  Key target;
+  std::reference_wrapper<Key> key{target};
+  std::function<int(int)> callback;
+  std::error_code error;
+  std::error_condition condition;
+  std::exception_ptr failure;
+  std::thread::id owner;
+  std::filesystem::path file;
+  std::any any;
+  std::optional<std::chrono::seconds> timeout;
+  std::vector<std::chrono::seconds> history;
+  const std::chrono::seconds fixed{1};
+};
+struct Refused {
+  int kept = 1;
+  std::atomic<Wide> wide;
+  std::mutex lock;
+  std::condition_variable ready;
+  std::ostringstream out;
+  std::chrono::duration<Key> odd;
+  int last = 2;
+};
+struct DurationState : tracer::shared_state<Scope> { std::chrono::seconds elapsed; };
+struct AtomicState : tracer::shared_state<Scope> { std::atomic<int> counter; };
+using Elapsed = std::chrono::milliseconds;
+using History = std::vector<std::chrono::system_clock::time_point>;
+}
+)cpp";
+  auto ast = clang::tooling::buildASTFromCodeWithArgs(source, arguments,
+                                                      "standard-value-schema-fixture.cc");
+  if (!ast || ast->getDiagnostics().hasErrorOccurred())
+    throw std::runtime_error("standard value fixture failed to parse");
+  auto &context = ast->getASTContext();
+  const auto check = [](bool ok, const std::string &what) {
+    if (!ok)
+      throw std::runtime_error("standard value schema: " + what);
+  };
+  const auto record = [&](const std::string &name) {
+    SchemaRecordFinder finder;
+    finder.name = "std_values::" + name;
+    finder.TraverseDecl(context.getTranslationUnitDecl());
+    check(finder.record != nullptr, "fixture record missing: " + name);
+    return finder.record;
+  };
+  const auto family = [](const std::string &type) {
+    StateFamilyKey key;
+    key.source_lineage_id[0] = 0x76;
+    key.cpp_state_type = type;
+    key.cpp_scope_type = "std_values::Scope";
+    return key;
+  };
+  const auto count = [](const std::string &text, const std::string &part) {
+    std::size_t found = 0;
+    for (auto at = text.find(part); at != std::string::npos; at = text.find(part, at + 1))
+      ++found;
+    return found;
+  };
+  const clang::QualType all(record("All")->getTypeForDecl(), 0);
+  const clang::QualType refused(record("Refused")->getTypeForDecl(), 0);
+  for (const auto access : {CodecAccess::public_members, CodecAccess::snapshot_members}) {
+    const auto built =
+        build_payload_schema(context, all, family("std_values::All"), {}, access);
+    check(bool(built), "payload rejected: " + built.error);
+    const auto &members = built.record->root->fields[0].message->fields;
+    const auto member = [&](const char *name) -> const SchemaField & {
+      const auto found = std::find_if(members.begin(), members.end(),
+                                      [&](const auto &f) { return f.name == name; });
+      check(found != members.end(), std::string("field missing: ") + name);
+      return *found;
+    };
+    using Parts = std::initializer_list<std::pair<const char *, SchemaKind>>;
+    const auto parts = [&](const SchemaField &field, const std::string &type, Parts expected) {
+      check(field.kind == SchemaKind::message && field.message &&
+                field.message->cpp_type.rfind(type, 0) == 0 &&
+                field.message->fields.size() == expected.size(),
+            "wrong form of " + field.name + ": " +
+                (field.message ? field.message->cpp_type : "not a message"));
+      std::size_t index = 0;
+      for (const auto &[part, kind] : expected) {
+        const auto &actual = field.message->fields[index++];
+        check(actual.name == part && actual.kind == kind && actual.number == index,
+              "wrong part of " + field.name + ": " + part);
+      }
+    };
+    const Parts integer_duration = {{"count", SchemaKind::signed_integer},
+                                    {"period_num", SchemaKind::signed_integer},
+                                    {"period_den", SchemaKind::signed_integer}};
+    parts(member("elapsed"), "std::chrono::duration<long", integer_duration);
+    parts(member("minutes"), "std::chrono::duration<double",
+          {{"count", SchemaKind::float64},
+           {"period_num", SchemaKind::signed_integer},
+           {"period_den", SchemaKind::signed_integer}});
+    for (const char *name : {"wall", "steady"}) {
+      parts(member(name), "std::chrono::time_point<",
+            {{"clock", SchemaKind::string}, {"time_since_epoch", SchemaKind::message}});
+      parts(member(name).message->fields[1], "std::chrono::duration<long", integer_duration);
+    }
+    parts(member("z"), "std::complex<double>",
+          {{"real", SchemaKind::float64}, {"imag", SchemaKind::float64}});
+    parts(member("wide_z"), "std::complex<long double>",
+          {{"real", SchemaKind::message}, {"imag", SchemaKind::message}});
+    parts(member("flags"), "std::bitset<16>",
+          {{"size", SchemaKind::unsigned_integer},
+           {"bytes", SchemaKind::bytes},
+           {"value", SchemaKind::unsigned_integer}});
+    parts(member("many"), "std::bitset<130>",
+          {{"size", SchemaKind::unsigned_integer}, {"bytes", SchemaKind::bytes}});
+    // An atomic is the value its load returns; the field keeps the type of the atomic.
+    check(member("counter").kind == SchemaKind::signed_integer &&
+              member("counter").bit_width == 32 &&
+              member("counter").cpp_type == "std::atomic<int>",
+          "std::atomic<int> is not a 32-bit integer");
+    check(member("ready").kind == SchemaKind::boolean, "std::atomic<bool> is not a bool");
+    check(member("kind").kind == SchemaKind::enumeration &&
+              member("kind").cpp_type == "std::atomic<std_values::Kind>",
+          "std::atomic of an enumeration is not an enumeration");
+    for (const char *name : {"current", "key"})
+      check(member(name).kind == SchemaKind::unsigned_integer && member(name).bit_width == 64,
+            std::string(name) + " is not an address");
+    parts(member("callback"), "std::function<int (int)>",
+          {{"empty", SchemaKind::boolean},
+           {"signature", SchemaKind::string},
+           {"target_type", SchemaKind::string}});
+    const Parts error = {{"value", SchemaKind::signed_integer},
+                         {"category", SchemaKind::string},
+                         {"category_address", SchemaKind::unsigned_integer}};
+    parts(member("error"), "std::error_code", error);
+    parts(member("condition"), "std::error_condition", error);
+    parts(member("failure"), "std::exception_ptr", {{"null", SchemaKind::boolean}});
+    check(member("failure").message->cpp_type == "std::exception_ptr",
+          "std::exception_ptr is named by the namespace that declares it");
+    parts(member("owner"), "std::thread::id",
+          {{"bytes", SchemaKind::bytes}, {"is_thread", SchemaKind::boolean}});
+    check(member("file").kind == SchemaKind::string &&
+              member("file").cpp_type == "std::filesystem::path",
+          "std::filesystem::path is not its native string");
+    const auto &any = member("any");
+    check(any.kind == SchemaKind::message && any.message->fields.size() == 8 &&
+              any.message->fields[5].name == "signed_value" &&
+              any.message->fields[6].name == "unsigned_value" &&
+              any.message->fields[7].name == "float_value" &&
+              any.message->fields[7].value->kind == SchemaKind::float64,
+          "std::any does not carry the arithmetic payloads");
+    check(member("timeout").kind == SchemaKind::optional &&
+              member("timeout").value->kind == SchemaKind::message &&
+              member("history").kind == SchemaKind::vector &&
+              member("history").value->message->cpp_type ==
+                  member("timeout").value->message->cpp_type &&
+              member("fixed").message->cpp_type == member("timeout").value->message->cpp_type,
+          "one duration type has more than one name");
+    google::protobuf::FileDescriptorSet set;
+    check(set.ParseFromString(built.record->descriptor_set), "descriptor malformed");
+    google::protobuf::DescriptorPool pool;
+    for (const auto &f : set.file())
+      check(pool.BuildFile(f) != nullptr, "descriptor rejected by a pool");
+
+    const auto codec = render_payload_codec_source(context, all, access);
+    check(bool(codec), "codec generation failed: " + codec.error);
+    const auto &text = codec.source;
+    // One codec for each type, however often the type is used.
+    // (milliseconds, minutes of double, the nanoseconds of both clocks, seconds.)
+    check(count(text, "template <> struct Codec<::std::chrono::duration<") == 4 &&
+              count(text, "template <> struct Codec<::std::chrono::time_point<") == 2,
+          "a duration or time point codec is missing or repeated");
+    check(text.find("\"std::chrono::system_clock\"") != std::string::npos &&
+              text.find("\"std::chrono::steady_clock\"") != std::string::npos,
+          "a time point does not name its clock");
+    // The atomic is loaded once, and nothing calls into what a wrapper or a category holds.
+    check(count(text, "v.load(::std::memory_order_relaxed)") == 4, "atomics are not loaded");
+    for (const char *call : {"target_type", "target<", ".name(", ".message(", "rethrow", "lock(",
+                             "native_handle", "hash<", ".what("})
+      check(text.find(call) == std::string::npos,
+            std::string("generated codec calls ") + call);
+    check(text.find("standard_value::function(w, f, !static_cast<bool>(v), \"int (int)\")") !=
+              std::string::npos,
+          "a function wrapper is not read as empty or not");
+    auto codec_ast = clang::tooling::buildASTFromCodeWithArgs(
+        "#include \"context_codec.hpp\"\n" + source + codec.source, arguments,
+        "standard-value-codec-fixture.cc");
+    check(codec_ast && !codec_ast->getDiagnostics().hasErrorOccurred(),
+          "generated codec did not compile");
+
+    // A value that is itself a standard value type, or a container of one, gets its codec.
+    for (const char *alias : {"Elapsed", "History"}) {
+      clang::QualType root;
+      for (const auto *decl : record("All")->getDeclContext()->decls())
+        if (const auto *found = llvm::dyn_cast<clang::TypedefNameDecl>(decl);
+            found && found->getName() == alias)
+          root = found->getUnderlyingType();
+      check(!root.isNull(), std::string("fixture alias missing: ") + alias);
+      auto key = family(root.getCanonicalType().getAsString());
+      const auto schema = build_payload_schema(context, root, key, {}, access);
+      check(bool(schema), std::string(alias) + " rejected: " + schema.error);
+      const auto root_codec = render_payload_codec_source(context, root, access);
+      check(bool(root_codec), std::string(alias) + " codec failed: " + root_codec.error);
+      auto root_ast = clang::tooling::buildASTFromCodeWithArgs(
+          "#include \"context_codec.hpp\"\n" + source + root_codec.source, arguments,
+          "standard-value-root-codec-fixture.cc");
+      check(root_ast && !root_ast->getDiagnostics().hasErrorOccurred(),
+            std::string(alias) + " codec did not compile");
+    }
+
+    // What has no value to read is left out by name, and the members beside it are kept.
+    const auto whole =
+        build_payload_schema(context, refused, family("std_values::Refused"), {}, access);
+    check(!whole && whole.error.find("std::atomic is loaded only where it holds a lock-free "
+                                     "scalar: wide") != std::string::npos,
+          "an atomic that is not lock-free: " + whole.error);
+    CapturePlan plan;
+    SnapshotFieldSelection selection;
+    selection.plan = &plan;
+    const auto partial = build_payload_schema(context, refused, family("std_values::Refused"),
+                                              {}, access, selection);
+    check(bool(partial), "partial payload rejected: " + partial.error);
+    const auto &message = *partial.record->root->fields[0].message;
+    check(message.fields.size() == 2 && message.fields[0].name == "kept" &&
+              message.fields[1].name == "last" && message.fields[1].number == 7,
+          "the members beside the ones left out are not kept");
+    const std::pair<const char *, const char *> reasons[] = {
+        {"wide", "std::atomic is loaded only where it holds a lock-free scalar"},
+        {"lock", "unsupported standard type: std::mutex"},
+        {"ready", "unsupported standard type: std::condition_variable"},
+        {"out", "unsupported standard type/specialization: std::basic_ostringstream"},
+        {"odd", "std::chrono::duration needs an arithmetic representation"}};
+    check(message.unavailable.size() == std::size(reasons), "members left out");
+    for (std::size_t i = 0; i < std::size(reasons); ++i)
+      check(message.unavailable[i].name == reasons[i].first &&
+                message.unavailable[i].reason.find(reasons[i].second) != std::string::npos,
+            std::string("reason of ") + reasons[i].first + ": " + message.unavailable[i].reason);
+    const auto partial_codec = render_payload_codec_source(context, refused, access, selection);
+    check(bool(partial_codec), "partial codec failed: " + partial_codec.error);
+    check(partial_codec.source.find("memory_order") == std::string::npos,
+          "an atomic that is not lock-free is loaded");
+    auto partial_ast = clang::tooling::buildASTFromCodeWithArgs(
+        "#include \"context_codec.hpp\"\n" + source + partial_codec.source, arguments,
+        "standard-value-partial-codec-fixture.cc");
+    check(partial_ast && !partial_ast->getDiagnostics().hasErrorOccurred(),
+          "generated partial codec did not compile");
+  }
+  // Retained shared state keeps refusing them: a state is not copied out once.
+  const std::pair<const char *, const char *> states[] = {
+      {"DurationState", "unsupported standard type/specialization: std::chrono::duration"},
+      {"AtomicState", "unsupported standard type/specialization: std::atomic"}};
+  for (const auto &[name, reason] : states) {
+    const auto state = build_state_schema(context, *record(name),
+                                          family(std::string("std_values::") + name));
+    check(!state && state.error.find(reason) != std::string::npos,
+          std::string(name) + " expected '" + reason + "', got '" + state.error + "'");
+  }
 }
 } // namespace
 
@@ -615,9 +909,9 @@ struct ViewList : tracer::shared_state<ViewScope> { std::vector<std::string_view
   auto capture_ast = clang::tooling::buildASTFromCodeWithArgs(R"cpp(
 #include <system_error>
 #include <thread>
-struct WithThreadId { std::thread::id id; };
+struct WithThread { std::thread worker; };
 struct WithErrorCode { int head; std::error_code code; };
-struct Outer { int head; WithThreadId inner; };
+struct Outer { int head; WithThread inner; };
 struct WithUnnamed { struct { int x; } inner; };
 struct WithUnnamedArray { struct { int x; } items[2]; };
 typedef struct { int y; } Named;
@@ -643,19 +937,20 @@ struct WithNamed { Named named; };
   };
   const char *unnamed_record = "unnamed record type cannot be captured automatically";
   for (const auto access : {CodecAccess::public_members, CodecAccess::snapshot_members}) {
-    expect_codec_error("WithThreadId", access, "unsupported standard type: std::thread::id");
-    expect_codec_error("Outer", access, "unsupported standard type: std::thread::id");
+    expect_codec_error("WithThread", access, "unsupported standard type: std::thread");
+    expect_codec_error("Outer", access, "unsupported standard type: std::thread");
     expect_codec_error("WithUnnamed", access, unnamed_record);
     // A record that a typedef names for linkage has a spelling, so it is still captured.
     const auto named = capture_codec("WithNamed", access);
     if (!named)
       throw std::runtime_error("typedef-named unnamed struct member was rejected: " + named.error);
   }
-  // std::error_code keeps a pointer: the public-member walk says so, the snapshot one cannot.
-  expect_codec_error("WithErrorCode", CodecAccess::public_members,
-                     "unsupported pointer/reference field: _M_cat");
-  expect_codec_error("WithErrorCode", CodecAccess::snapshot_members,
-                     "unsupported standard type: std::error_code");
+  // std::error_code is read through its interface (#176), not through the pointer it keeps.
+  for (const auto access : {CodecAccess::public_members, CodecAccess::snapshot_members}) {
+    const auto code = capture_codec("WithErrorCode", access);
+    if (!code || code.source.find("struct Codec<::std::error_code>") == std::string::npos)
+      throw std::runtime_error("std::error_code member has no codec: " + code.error);
+  }
   expect_codec_error("WithUnnamedArray", CodecAccess::snapshot_members, unnamed_record);
   google::protobuf::DescriptorPool pool;
   google::protobuf::FileDescriptorSet definitions;
@@ -1443,6 +1738,7 @@ struct PartialAllocator { int keep = 1; std::basic_string<char, std::char_traits
   batch_receiver.close_epoch();
   assert(batch_ledger->retained_schema_bytes() == 0);
   verify_recursive_schema(arguments);
+  verify_standard_value_schema(arguments);
   verify_context_schema_roundtrip();
   verify_partial_schema(arguments);
 }

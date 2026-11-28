@@ -1004,6 +1004,23 @@ function(tracer_add_native_repl)
           --require-gcc)
       set_tests_properties(native_repl_capture_wide_strings_gcc PROPERTIES TIMEOUT 900
         SKIP_RETURN_CODE 77)
+      # Value types of the standard library in automatic capture (issue #176): chrono, complex,
+      # bitset, atomic, reference_wrapper, function, error_code, exception_ptr, thread::id,
+      # filesystem::path and std::any, on the direct and the prepared route. The test builds its
+      # fixture with the project compiler and, in the second test, with a GCC (skipped, exit 77,
+      # without one).
+      add_test(NAME native_repl_capture_std_values
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/repl_capture_std_values.py"
+          --repl $<TARGET_FILE:clang-tracer-repl> --server $<TARGET_FILE:clang-tracer-server>
+          --agent $<TARGET_FILE:clang_tracer_agent> --compiler "${CMAKE_CXX_COMPILER}")
+      set_tests_properties(native_repl_capture_std_values PROPERTIES TIMEOUT 900)
+      add_test(NAME native_repl_capture_std_values_gcc
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/repl_capture_std_values.py"
+          --repl $<TARGET_FILE:clang-tracer-repl> --server $<TARGET_FILE:clang-tracer-server>
+          --agent $<TARGET_FILE:clang_tracer_agent> --compiler "${_unnamed_receiver_gcc}"
+          --require-gcc)
+      set_tests_properties(native_repl_capture_std_values_gcc PROPERTIES TIMEOUT 900
+        SKIP_RETURN_CODE 77)
       # Narrow and unsigned 32-bit integers in DWARF-resolved signatures (issue #145), built by the
       # project compiler and, in the second test, rebuilt by the test with a GCC (skipped, exit 77,
       # without one).
