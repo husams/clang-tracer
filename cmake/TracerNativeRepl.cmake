@@ -1004,6 +1004,21 @@ function(tracer_add_native_repl)
           --require-gcc)
       set_tests_properties(native_repl_capture_wide_strings_gcc PROPERTIES TIMEOUT 900
         SKIP_RETURN_CODE 77)
+      # Records that hold a base more than once (issue #179): one probed function, on the direct
+      # and the prepared route, in the project compiler and, in the second test, a GCC (skipped,
+      # exit 77, without one).
+      add_test(NAME native_repl_repeated_bases
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/repl_repeated_bases.py"
+          --repl $<TARGET_FILE:clang-tracer-repl> --server $<TARGET_FILE:clang-tracer-server>
+          --agent $<TARGET_FILE:clang_tracer_agent> --compiler "${CMAKE_CXX_COMPILER}")
+      set_tests_properties(native_repl_repeated_bases PROPERTIES TIMEOUT 600)
+      add_test(NAME native_repl_repeated_bases_gcc
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/repl_repeated_bases.py"
+          --repl $<TARGET_FILE:clang-tracer-repl> --server $<TARGET_FILE:clang-tracer-server>
+          --agent $<TARGET_FILE:clang_tracer_agent> --compiler "${_unnamed_receiver_gcc}"
+          --require-gcc)
+      set_tests_properties(native_repl_repeated_bases_gcc PROPERTIES TIMEOUT 600
+        SKIP_RETURN_CODE 77)
       # Value types of the standard library in automatic capture (issue #176): chrono, complex,
       # bitset, atomic, reference_wrapper, function, error_code, exception_ptr, thread::id,
       # filesystem::path and std::any, on the direct and the prepared route. The test builds its
