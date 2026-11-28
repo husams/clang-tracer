@@ -1,15 +1,12 @@
 #include "repl_capture_install.hpp"
 
-#include <stdexcept>
-
 namespace capi {
 
 Calls calls;
 
-__attribute__((noinline)) int use_all(const ThreadId &, const ErrorCode &,
-                                      const ExceptionPtr &, const ExceptionPtr &,
-                                      const Nested &, const AnonStruct &, const AnonGroup &,
-                                      const Owner &, const Sibling &) {
+__attribute__((noinline)) int use_all(const Worker &, const Condition &, const Lock &,
+                                      const Lock &, const Nested &, const AnonStruct &,
+                                      const AnonGroup &, const Owner &, const Sibling &) {
   ++calls.all;
   return 1;
 }
@@ -37,15 +34,16 @@ struct Holder {
 
 void run_once() {
   const Sibling sibling;
-  const ThreadId thread_id;
-  const ErrorCode error_code;
-  const ExceptionPtr empty;
-  ExceptionPtr set;
-  set.error = std::make_exception_ptr(std::runtime_error("boom"));
+  const Worker worker;
+  const Condition condition;
+  const Lock free;
+  const Lock held;
+  // The second mutex is locked while the probe runs: capture never takes it.
+  const std::lock_guard<std::mutex> hold(held.m);
   const Nested nested;
   const AnonStruct anon_struct;
   const AnonGroup anon_group;
-  use_all(thread_id, error_code, empty, set, nested, anon_struct, anon_group, Owner(), sibling);
+  use_all(worker, condition, free, held, nested, anon_struct, anon_group, Owner(), sibling);
   use_contained(Local(), sibling);
   Holder().use(Plain());
 }

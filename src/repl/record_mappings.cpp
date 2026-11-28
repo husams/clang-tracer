@@ -332,6 +332,26 @@ class Generator {
           }
           return true;
         }
+        // Standard value types the structural codecs of event_value.hpp decode.
+        const bool chrono = primary.find("chrono::") != std::string::npos;
+        if (simple == "bitset") {
+          return true;
+        }
+        if (simple == "complex" || (chrono && simple == "duration")) {
+          if (args.size() && args[0].getKind() == clang::TemplateArgument::Type &&
+              args[0].getAsType()->isArithmeticType()) {
+            return supported(args[0].getAsType(), reason, depth + 1, waiting_for_field);
+          }
+          reason = "std::" + simple + " needs an arithmetic type to have an automatic codec";
+          return false;
+        }
+        if (chrono && simple == "time_point") {
+          if (args.size() == 2 && args[1].getKind() == clang::TemplateArgument::Type) {
+            return supported(args[1].getAsType(), reason, depth + 1, waiting_for_field);
+          }
+          reason = "std::chrono::time_point needs a duration to have an automatic codec";
+          return false;
+        }
         if (simple == "unique_ptr" || simple == "shared_ptr" || simple == "weak_ptr") {
           if (simple == "weak_ptr") {
             return true;

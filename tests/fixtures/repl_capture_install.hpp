@@ -2,9 +2,9 @@
 // record it can encode. The functions count their calls.
 #pragma once
 
-#include <exception>
+#include <condition_variable>
+#include <mutex>
 #include <string>
-#include <system_error>
 #include <thread>
 
 namespace capi {
@@ -15,19 +15,21 @@ struct Sibling {
   std::string name = "ada";
 };
 
-// Standard-library records without a codec.
-struct ThreadId {
-  std::thread::id id = std::this_thread::get_id();
+// Standard-library records without a codec: they hold no value to copy. (A std::thread::id,
+// a std::error_code and a std::exception_ptr, which stood here first, are captured since
+// issue #176.)
+struct Worker {
+  std::thread worker;
   int tail = 5;
 };
-struct ErrorCode {
-  std::error_code code = std::make_error_code(std::errc::invalid_argument);
+struct Condition {
+  std::condition_variable ready;
 };
-struct ExceptionPtr {
-  std::exception_ptr error;
+struct Lock {
+  mutable std::mutex m;
 };
 struct Middle {
-  std::thread::id id = std::this_thread::get_id();
+  std::thread worker;
 };
 struct Nested {
   int head = 1;
@@ -78,9 +80,9 @@ struct Local {
 
 // Takes every record that capture reports by name, a private nested type it can encode, and the
 // one it can encode.
-int use_all(const ThreadId &, const ErrorCode &, const ExceptionPtr &empty,
-            const ExceptionPtr &set, const Nested &, const AnonStruct &, const AnonGroup &,
-            const Owner &, const Sibling &);
+int use_all(const Worker &, const Condition &, const Lock &free, const Lock &held,
+            const Nested &, const AnonStruct &, const AnonGroup &, const Owner &,
+            const Sibling &);
 // Takes the record that the schema accepts and the generated codec cannot spell.
 int use_contained(const Local &, const Sibling &);
 

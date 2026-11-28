@@ -1,5 +1,6 @@
 #pragma once
 // Record types that contain themselves, for the automatic capture tests.
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -87,6 +88,7 @@ private:
   Slot slot_;
   std::vector<Slot> slots_;
   Boxed<Slot> boxed_;
+  std::atomic<Mode> gate_{Mode::slow};
   Mode mode_ : 3;
   Level level_ : 2;
   bool flag_ : 1;

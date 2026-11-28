@@ -279,6 +279,353 @@ std::string member_pointer_spelling(clang::ASTContext &ast, clang::QualType type
   return result;
 }
 
+bool system_default_specialization(clang::ASTContext &ast,
+                                   const clang::ClassTemplateSpecializationDecl *s) {
+  if (!s) {
+    return false;
+  }
+  // A QualType's RecordType can retain an earlier forward declaration of a
+  // specialization (often created while parsing the standard container
+  // header).  In particular, looking only at that declaration can report
+  // TSK_Undeclared/TSK_ImplicitInstantiation even when the program later
+  // provides an explicit specialization in a project header.  Make the
+  // admission decision from the most recent definition when one exists.
+  if (const auto *definition =
+          llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(
+              s->getDefinition())) {
+    s = definition;
+  }
+  const auto kind = s->getSpecializationKind();
+  const auto *primary = s->getSpecializedTemplate();
+  if (!primary ||
+      !physical_standard_library_header(ast, primary->getLocation()))
+    return false;
+  if (kind == clang::TSK_ImplicitInstantiation) {
+    return true;
+  }
+  if (kind == clang::TSK_Undeclared) {
+    return true;
+  }
+  if (kind == clang::TSK_ExplicitSpecialization ||
+      kind == clang::TSK_ExplicitInstantiationDeclaration ||
+      kind == clang::TSK_ExplicitInstantiationDefinition) {
+    return physical_standard_library_header(ast, s->getLocation());
+  }
+  return false;
+}
+
+// The qualified name of a declaration without the inline namespaces a standard library
+// puts in it: std::chrono::_V2::system_clock is std::chrono::system_clock. Empty for a
+// declaration that is not in namespaces and classes only.
+std::string plain_qualified_name(const clang::NamedDecl *decl) {
+  if (!decl)
+    return {};
+  std::string name = decl->getNameAsString();
+  for (const auto *context = decl->getDeclContext(); context && !context->isTranslationUnit();
+       context = context->getParent()) {
+    if (const auto *space = llvm::dyn_cast<clang::NamespaceDecl>(context)) {
+      if (space->isAnonymousNamespace())
+        return {};
+      if (!space->isInline())
+        name = space->getNameAsString() + "::" + name;
+    } else if (const auto *record = llvm::dyn_cast<clang::RecordDecl>(context)) {
+      if (!record->getIdentifier())
+        return {};
+      name = record->getNameAsString() + "::" + name;
+    } else if (!llvm::isa<clang::LinkageSpecDecl>(context) &&
+               !llvm::isa<clang::ExportDecl>(context)) {
+      return {};
+    }
+  }
+  return name;
+}
+
+// A value type of the standard library that capture reads through its public interface
+// instead of walking its private members (issue #176). What each one is captured as is
+// described once, here: the schema builder and the codec generator both follow it.
+struct StandardValue {
+  enum class Kind {
+    none,
+    duration,          // count, period_num, period_den
+    time_point,        // clock, time_since_epoch
+    complex,           // real, imag
+    bitset,            // size, bytes and, up to 64 bits, value
+    atomic,            // the value one relaxed load returns
+    reference_wrapper, // the address of the object referred to
+    function,          // empty, signature, target_type
+    error_code,        // value, category, category_address
+    exception_ptr,     // null
+    thread_id,         // bytes, is_thread
+    path               // the native string
+  };
+  Kind kind = Kind::none;
+  // Why a value of this type is not captured; the type is still one of the above.
+  std::string error;
+  // The public name of the type, and the spelling generated code names it by.
+  std::string name, spelling;
+  const clang::CXXRecordDecl *record = nullptr;
+  // The representation of a duration, the duration of a time point, the component of a
+  // complex number, the type an atomic loads.
+  clang::QualType inner;
+  std::int64_t period_num = 0, period_den = 0;
+  std::uint64_t bits = 0;
+  // The clock of a time point, the signature of a function wrapper.
+  std::string label;
+  explicit operator bool() const { return kind != Kind::none; }
+};
+
+StandardValue standard_value_of(clang::QualType type) {
+  StandardValue value;
+  if (type.isNull())
+    return value;
+  const auto *record = type->getAsCXXRecordDecl();
+  if (!record)
+    return value;
+  auto &ast = record->getASTContext();
+  const auto *special = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
+  const auto name = special ? plain_qualified_name(special->getSpecializedTemplate())
+                            : plain_qualified_name(record);
+  using Kind = StandardValue::Kind;
+  static const std::pair<const char *, Kind> templates[] = {
+      {"std::chrono::duration", Kind::duration},
+      {"std::chrono::time_point", Kind::time_point},
+      {"std::complex", Kind::complex},
+      {"std::bitset", Kind::bitset},
+      {"std::atomic", Kind::atomic},
+      {"std::reference_wrapper", Kind::reference_wrapper},
+      {"std::function", Kind::function}};
+  // libstdc++ declares std::exception_ptr in std::__exception_ptr and libc++ names
+  // std::thread::id std::__thread_id.
+  static const std::pair<const char *, Kind> records[] = {
+      {"std::error_code", Kind::error_code},
+      {"std::error_condition", Kind::error_code},
+      {"std::exception_ptr", Kind::exception_ptr},
+      {"std::__exception_ptr::exception_ptr", Kind::exception_ptr},
+      {"std::thread::id", Kind::thread_id},
+      {"std::__thread_id", Kind::thread_id},
+      {"std::filesystem::path", Kind::path},
+      {"std::experimental::filesystem::path", Kind::path}};
+  Kind kind = Kind::none;
+  if (special) {
+    for (const auto &[known, known_kind] : templates)
+      if (name == known)
+        kind = known_kind;
+  } else {
+    for (const auto &[known, known_kind] : records)
+      if (name == known)
+        kind = known_kind;
+  }
+  // A matching name is not enough: the declaration has to come from the headers of the
+  // toolchain's standard library, and a specialization must not be the program's own.
+  if (kind == Kind::none ||
+      (special ? !system_default_specialization(ast, special)
+               : !physical_standard_library_header(ast, record->getLocation())))
+    return value;
+  value.kind = kind;
+  value.record = record;
+  clang::PrintingPolicy policy(ast.getLangOpts());
+  policy.SuppressTagKeyword = true;
+  const auto unqualified = type.getCanonicalType().getUnqualifiedType();
+  value.spelling = "::" + unqualified.getAsString(policy);
+  value.name = special ? unqualified.getAsString(policy)
+               : name == "std::__exception_ptr::exception_ptr" ? "std::exception_ptr"
+               : name == "std::__thread_id"                    ? "std::thread::id"
+                                                               : name;
+  if (!record->hasDefinition()) {
+    value.error = "incomplete standard type " + value.name;
+    return value;
+  }
+  // Generated code names the type: a lambda or an unnamed type among its arguments cannot be.
+  for (const char *unnamable : {"(lambda", "(unnamed", "(anonymous"})
+    if (value.spelling.find(unnamable) != std::string::npos) {
+      value.error = "generated code cannot name " + value.name;
+      return value;
+    }
+  switch (kind) {
+  case Kind::duration: {
+    const auto rep = arg(special, 0);
+    const auto *period = spec(arg(special, 1));
+    if (rep.isNull() || !rep->isArithmeticType() || !period ||
+        plain_qualified_name(period->getSpecializedTemplate()) != "std::ratio" ||
+        !system_default_specialization(ast, period) || period->getTemplateArgs().size() != 2 ||
+        period->getTemplateArgs()[0].getKind() != clang::TemplateArgument::Integral ||
+        period->getTemplateArgs()[1].getKind() != clang::TemplateArgument::Integral) {
+      value.error = "std::chrono::duration needs an arithmetic representation and a std::ratio "
+                    "period";
+      return value;
+    }
+    value.inner = rep;
+    value.period_num = period->getTemplateArgs()[0].getAsIntegral().getSExtValue();
+    value.period_den = period->getTemplateArgs()[1].getAsIntegral().getSExtValue();
+    return value;
+  }
+  case Kind::time_point: {
+    const auto clock = arg(special, 0), duration = arg(special, 1);
+    const auto inner = standard_value_of(duration);
+    if (clock.isNull() || inner.kind != Kind::duration) {
+      value.error = "std::chrono::time_point needs a clock and a std::chrono::duration";
+      return value;
+    }
+    if (!inner.error.empty()) {
+      value.error = inner.error;
+      return value;
+    }
+    // The clock is part of the value: a steady-clock time is not a wall-clock time.
+    const auto *clock_record = clock->getAsCXXRecordDecl();
+    const auto clock_name = clock_record ? plain_qualified_name(clock_record) : std::string{};
+    value.label = clock_name.rfind("std::", 0) == 0 &&
+                          physical_standard_library_header(ast, clock_record->getLocation())
+                      ? clock_name
+                      : clock.getCanonicalType().getAsString(policy);
+    value.inner = duration;
+    return value;
+  }
+  case Kind::complex:
+    value.inner = arg(special, 0);
+    if (value.inner.isNull() || !value.inner->isRealFloatingType())
+      value.error = "std::complex needs a floating-point component";
+    return value;
+  case Kind::bitset: {
+    if (special->getTemplateArgs().size() != 1 ||
+        special->getTemplateArgs()[0].getKind() != clang::TemplateArgument::Integral) {
+      value.error = "std::bitset needs a size";
+      return value;
+    }
+    value.bits = special->getTemplateArgs()[0].getAsIntegral().getZExtValue();
+    // The bits are read where the object stores them, so that no copy of any size is made
+    // in the target: words of an unsigned type, the least significant first. That is the
+    // layout of libstdc++ and of libc++; anything else is not read.
+    std::vector<const clang::FieldDecl *> members;
+    std::function<void(const clang::CXXRecordDecl *)> collect =
+        [&](const clang::CXXRecordDecl *owner) {
+          owner = owner ? owner->getDefinition() : nullptr;
+          if (!owner)
+            return;
+          for (const auto &base : owner->bases())
+            collect(base.getType()->getAsCXXRecordDecl());
+          for (const auto *member : owner->fields())
+            members.push_back(member);
+        };
+    collect(record);
+    bool words = ast.getTargetInfo().isLittleEndian() && ast.getCharWidth() == 8 &&
+                 ast.getTypeSize(type) >= value.bits;
+    if (words && value.bits) {
+      words = members.size() == 1;
+      if (words) {
+        auto word = members[0]->getType().getCanonicalType();
+        if (const auto *array = ast.getAsConstantArrayType(word))
+          word = array->getElementType().getCanonicalType();
+        words = word->isUnsignedIntegerType() && !word->isBooleanType() &&
+                !members[0]->isBitField() &&
+                ast.getTypeSize(members[0]->getType()) == ast.getTypeSize(type);
+      }
+    }
+    if (!words)
+      value.error = "the layout of std::bitset is not one capture can read";
+    return value;
+  }
+  case Kind::atomic: {
+    value.inner = arg(special, 0);
+    // One load, and only where it is a single instruction: an atomic that is not lock-free
+    // loads under a lock of the target, which capture never takes.
+    const auto loaded = value.inner.isNull() ? clang::QualType{} : value.inner.getCanonicalType();
+    const bool scalar =
+        !loaded.isNull() && !loaded.isVolatileQualified() &&
+        (loaded->isIntegralOrEnumerationType() || loaded->isPointerType() ||
+         loaded->isSpecificBuiltinType(clang::BuiltinType::Float) ||
+         loaded->isSpecificBuiltinType(clang::BuiltinType::Double)) &&
+        !loaded->isBitIntType();
+    const auto width = scalar ? ast.getTypeSize(loaded) : 0;
+    if (!scalar || !width || (width & (width - 1)) != 0 ||
+        width > ast.getTargetInfo().getMaxAtomicInlineWidth())
+      value.error = "std::atomic is loaded only where it holds a lock-free scalar";
+    return value;
+  }
+  case Kind::function: {
+    const auto signature = arg(special, 0);
+    if (signature.isNull() || !signature->isFunctionType()) {
+      value.error = "std::function needs a function type";
+      return value;
+    }
+    value.label = signature.getCanonicalType().getAsString(policy);
+    return value;
+  }
+  case Kind::path:
+    // The native string of a path is a std::string everywhere but on Windows.
+    if (ast.getTargetInfo().getTriple().isOSWindows())
+      value.error = "std::filesystem::path is captured only where its native string is narrow";
+    return value;
+  case Kind::reference_wrapper:
+  case Kind::error_code:
+  case Kind::exception_ptr:
+  case Kind::thread_id:
+  case Kind::none:
+    return value;
+  }
+  return value;
+}
+
+// The Codec<T> specialization of one standard value type. The body uses the public
+// interface of the type only, through inline members: it calls no code of the target, takes
+// no lock and allocates nothing. The helpers are in context_codec.hpp (standard_value).
+// `type_name` is the name generated code gives the type: its spelling, or an alias when a
+// template argument cannot be named from namespace scope.
+std::string standard_value_codec(const StandardValue &value, const std::string &type_name) {
+  using Kind = StandardValue::Kind;
+  std::string body;
+  switch (value.kind) {
+  case Kind::duration:
+    body = "return standard_value::duration(w, f, v, b);";
+    break;
+  case Kind::time_point:
+    body = "return standard_value::time_point(w, f, v, " + string_literal(value.label) + ", b);";
+    break;
+  case Kind::complex:
+    body = "return standard_value::complex(w, f, v, b);";
+    break;
+  case Kind::bitset:
+    body = "return standard_value::bitset(w, f, __builtin_addressof(v), " +
+           std::to_string(value.bits) + "ULL);";
+    break;
+  case Kind::atomic:
+    // One relaxed load of the live object. A copy of its bytes would not be a load.
+    body = "return standard_value::loaded(w, f, v.load(::std::memory_order_relaxed), b);";
+    break;
+  case Kind::reference_wrapper:
+    body = "return w.u64(f, reinterpret_cast<::std::uintptr_t>(__builtin_addressof(v.get())));";
+    break;
+  case Kind::function:
+    // Whether a target is stored is read; the target is never called, and neither is the
+    // manager function target_type() would call.
+    body = "return standard_value::function(w, f, !static_cast<bool>(v), " +
+           string_literal(value.label) + ");";
+    break;
+  case Kind::error_code:
+    // The category is identified by its address. name() and message() are virtual and can
+    // run code of the program, so they are not called; the two categories of the library
+    // are recognised by address.
+    body = "return standard_value::error(w, f, v.value(), __builtin_addressof(v.category()), "
+           "__builtin_addressof(::std::generic_category()), "
+           "__builtin_addressof(::std::system_category()));";
+    break;
+  case Kind::exception_ptr:
+    body = "return standard_value::exception(w, f, !static_cast<bool>(v));";
+    break;
+  case Kind::thread_id:
+    body = "return standard_value::thread_id(w, f, __builtin_addressof(v), sizeof(v), !(v == " +
+           value.spelling + "()));";
+    break;
+  case Kind::path:
+    body = "return Codec<::std::string>::write(w, f, v.native(), b);";
+    break;
+  case Kind::none:
+    return {};
+  }
+  return "template <> struct Codec<" + type_name + "> {\n"
+         " static bool write(BoundedProtoWriter& w, std::uint32_t f, const " + type_name +
+         "& v, [[maybe_unused]] EncodeBudget& b) noexcept {\n  " + body + "\n }\n};\n";
+}
+
 struct Builder {
   clang::ASTContext &ast;
   SchemaLimits limits;
@@ -439,37 +786,7 @@ struct Builder {
 
   bool system_default_specialization(
       const clang::ClassTemplateSpecializationDecl *s) const {
-    if (!s) {
-      return false;
-    }
-    // A QualType's RecordType can retain an earlier forward declaration of a
-    // specialization (often created while parsing the standard container
-    // header).  In particular, looking only at that declaration can report
-    // TSK_Undeclared/TSK_ImplicitInstantiation even when the program later
-    // provides an explicit specialization in a project header.  Make the
-    // admission decision from the most recent definition when one exists.
-    if (const auto *definition =
-            llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(
-                s->getDefinition())) {
-      s = definition;
-    }
-    const auto kind = s->getSpecializationKind();
-    const auto *primary = s->getSpecializedTemplate();
-    if (!primary ||
-        !physical_standard_library_header(ast, primary->getLocation()))
-      return false;
-    if (kind == clang::TSK_ImplicitInstantiation) {
-      return true;
-    }
-    if (kind == clang::TSK_Undeclared) {
-      return true;
-    }
-    if (kind == clang::TSK_ExplicitSpecialization ||
-        kind == clang::TSK_ExplicitInstantiationDeclaration ||
-        kind == clang::TSK_ExplicitInstantiationDefinition) {
-      return physical_standard_library_header(ast, s->getLocation());
-    }
-    return false;
+    return context_engine::system_default_specialization(ast, s);
   }
 
   void collect_fields(const clang::CXXRecordDecl *r, SchemaMessage &out,
@@ -548,6 +865,93 @@ struct Builder {
         capture->described.insert(f);
       if (!append_field(r, out, std::move(sf), owners))
         return;
+    }
+  }
+
+  // A standard value type as the parts its adapter captures; see StandardValue. The codec
+  // is standard_value_codec with the helpers of context_codec.hpp.
+  void describe_standard(const StandardValue &value, const std::string &name, unsigned depth,
+                         SchemaField &out) {
+    using Kind = StandardValue::Kind;
+    out.cpp_type = value.name;
+    if (!value.error.empty()) {
+      error = value.error + ": " + name;
+      return;
+    }
+    const unsigned pointer_width = ast.getTypeSize(ast.VoidPtrTy);
+    const auto record = [&](std::vector<SchemaField> fields) {
+      auto message = parts(value.name);
+      message->fields = std::move(fields);
+      out.kind = SchemaKind::message;
+      out.message = std::move(message);
+    };
+    switch (value.kind) {
+    case Kind::duration: {
+      auto count = describe(value.inner, "count", 1, depth + 1);
+      if (error.empty())
+        record({std::move(count),
+                snapshot_scalar("period_num", 2, SchemaKind::signed_integer, 64),
+                snapshot_scalar("period_den", 3, SchemaKind::signed_integer, 64)});
+      return;
+    }
+    case Kind::time_point: {
+      auto since_epoch = describe(value.inner, "time_since_epoch", 2, depth + 1);
+      if (error.empty())
+        record({snapshot_scalar("clock", 1, SchemaKind::string, 0), std::move(since_epoch)});
+      return;
+    }
+    case Kind::complex: {
+      auto real = describe(value.inner, "real", 1, depth + 1);
+      auto imag = describe(value.inner, "imag", 2, depth + 1);
+      if (error.empty())
+        record({std::move(real), std::move(imag)});
+      return;
+    }
+    case Kind::bitset: {
+      // `bytes` holds bit i in bit i % 8 of byte i / 8.
+      std::vector<SchemaField> fields{
+          snapshot_scalar("size", 1, SchemaKind::unsigned_integer, 64),
+          snapshot_scalar("bytes", 2, SchemaKind::bytes, 0)};
+      if (value.bits <= 64)
+        fields.push_back(snapshot_scalar("value", 3, SchemaKind::unsigned_integer, 64));
+      record(std::move(fields));
+      return;
+    }
+    case Kind::atomic:
+      if (value.inner->isPointerType()) {
+        out.kind = SchemaKind::unsigned_integer;
+        out.bit_width = pointer_width;
+      } else {
+        out = describe(value.inner, name, out.number, depth);
+        out.cpp_type = value.name;
+      }
+      return;
+    case Kind::reference_wrapper:
+      out.kind = SchemaKind::unsigned_integer;
+      out.bit_width = pointer_width;
+      return;
+    case Kind::function:
+      record({snapshot_scalar("empty", 1, SchemaKind::boolean, 1),
+              snapshot_scalar("signature", 2, SchemaKind::string, 0),
+              snapshot_scalar("target_type", 3, SchemaKind::string, 0)});
+      return;
+    case Kind::error_code:
+      record({snapshot_scalar("value", 1, SchemaKind::signed_integer, 32),
+              snapshot_scalar("category", 2, SchemaKind::string, 0),
+              snapshot_scalar("category_address", 3, SchemaKind::unsigned_integer, 64)});
+      return;
+    case Kind::exception_ptr:
+      record({snapshot_scalar("null", 1, SchemaKind::boolean, 1)});
+      return;
+    case Kind::thread_id:
+      record({snapshot_scalar("bytes", 1, SchemaKind::bytes, 0),
+              snapshot_scalar("is_thread", 2, SchemaKind::boolean, 1)});
+      return;
+    case Kind::path:
+      out.kind = SchemaKind::string;
+      return;
+    case Kind::none:
+      return;
     }
   }
 
@@ -725,6 +1129,12 @@ struct Builder {
           "user-defined standard-library specialization is unsupported: " + tn;
       return out;
     }
+    if (payload) {
+      if (const auto standard = standard_value_of(t)) {
+        describe_standard(standard, name, depth, out);
+        return out;
+      }
+    }
     if (snapshot && (owning_snapshot_pointer(tn) || tn == "std::weak_ptr" ||
                      tn == "std::variant")) {
       auto record = std::make_shared<SchemaMessage>();
@@ -772,7 +1182,7 @@ struct Builder {
       out.message = std::move(record);
       return out;
     }
-    if (snapshot && tn.empty()) {
+    if ((snapshot || payload) && tn.empty()) {
       const auto *record = t->getAsCXXRecordDecl();
       const auto standard = record ? without_std_inline_namespace(record->getQualifiedNameAsString())
                                    : std::string{};
@@ -799,6 +1209,10 @@ struct Builder {
           add_optional("bool_value", 3, SchemaKind::boolean, 1);
           add_optional("string_value", 4, SchemaKind::string, 0);
           add_optional("type_name", 5, SchemaKind::string, 0);
+          // The arithmetic payloads other than int and bool; `kind` names the type.
+          add_optional("signed_value", 6, SchemaKind::signed_integer, 64);
+          add_optional("unsigned_value", 7, SchemaKind::unsigned_integer, 64);
+          add_optional("float_value", 8, SchemaKind::float64, 0);
         }
         out.kind = SchemaKind::message;
         out.message = std::move(message);
@@ -1575,13 +1989,18 @@ SchemaRecord::SchemaRecord(StateFamilyKey f, std::string root, std::string rev,
                           [](auto n, const auto &s) { return n + s.size(); })) {
 }
 
-CodecSourceResult
-render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> roots,
-                           CodecAccess access_policy, const SnapshotFieldSelection &selection,
-                           SchemaRecursion recursion) {
+// `payloads` are the types captured that are not state records: a standard value type among
+// them, or inside one of them, needs its codec although no record holds it.
+static CodecSourceResult
+render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> roots,
+                     ::tracer::compat::span<const clang::QualType> payloads,
+                     CodecAccess access_policy, const SnapshotFieldSelection &selection,
+                     SchemaRecursion recursion) {
   const bool snapshot = access_policy == CodecAccess::snapshot_members;
   CodecSourceResult result;
   std::vector<const clang::CXXRecordDecl *> records, unions;
+  std::vector<StandardValue> standard_values;
+  std::unordered_set<std::string> standard_done;
   std::unordered_set<const clang::CXXRecordDecl *> done, active;
   std::function<void(clang::QualType)> gather_type;
   std::function<void(const clang::CXXRecordDecl *)> gather_record;
@@ -1598,6 +2017,15 @@ render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* co
         gather_type(array->getElementType());
         return;
       }
+    }
+    if (const auto standard = standard_value_of(t)) {
+      // One codec for each type, after the codec of the duration a time point holds.
+      if (standard.error.empty() && standard_done.insert(standard.spelling).second) {
+        if (standard.kind == StandardValue::Kind::time_point)
+          gather_type(standard.inner);
+        standard_values.push_back(standard);
+      }
+      return;
     }
     if (auto *s = spec(t)) {
       auto n = template_name(s);
@@ -1692,6 +2120,10 @@ render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* co
   for (const auto *root : roots) {
     gather_record(root);
   }
+  for (const auto &payload : payloads) {
+    if (!payload.isNull())
+      gather_type(payload.getNonReferenceType());
+  }
   if (!result.error.empty()) {
     return result;
   }
@@ -1727,6 +2159,8 @@ render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* co
   const auto record_name = [&](const clang::CXXRecordDecl *record) {
     return spell(record, record_spelling(record));
   };
+  for (const auto &value : standard_values)
+    source << standard_value_codec(value, spell(value.record, value.spelling.substr(2)));
   for (const auto *record : unions) {
     const auto type_name = record_name(record);
     source << "template <> struct UnionAlternatives<" << type_name << "> {\n"
@@ -1903,6 +2337,13 @@ render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* co
   return result;
 }
 
+CodecSourceResult
+render_state_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> roots,
+                           CodecAccess access_policy, const SnapshotFieldSelection &selection,
+                           SchemaRecursion recursion) {
+  return render_codec_sources(roots, {}, access_policy, selection, recursion);
+}
+
 CodecSourceResult render_state_codec_source(const clang::CXXRecordDecl &root) {
   const clang::CXXRecordDecl *roots[] = {&root};
   return render_state_codec_sources(roots);
@@ -1969,7 +2410,7 @@ render_context_codec_sources(clang::ASTContext& ast,
   for (const auto payload : payload_roots) {
     visit(payload);
   }
-  return render_state_codec_sources(roots, access_policy, selection, recursion);
+  return render_codec_sources(roots, payload_roots, access_policy, selection, recursion);
 }
 
 CodecSourceResult render_snapshot_member_accessors(
@@ -2406,6 +2847,10 @@ SchemaResult build_payload_schema(clang::ASTContext &ast,
                                   SchemaRecursion recursion) {
   return build_payload_schema_impl(ast, payload, std::move(family), limits,
                                    access_policy, selection, recursion);
+}
+
+bool has_standard_value_adapter(clang::QualType type) {
+  return !type.isNull() && bool(standard_value_of(type.getNonReferenceType()));
 }
 
 const std::string *CapturePlan::reason(const clang::FieldDecl &field) const {

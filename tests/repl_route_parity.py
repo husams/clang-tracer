@@ -37,6 +37,7 @@ SKIP = 77
 
 HEADER = r"""#pragma once
 #include <any>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -96,12 +97,13 @@ struct SharedPtrMember {
 };
 struct UniquePtrMember { std::unique_ptr<int> p{new int(5)}; std::unique_ptr<int> null; };
 struct UniqueArray { std::unique_ptr<int[]> p{new int[2]{1, 2}}; };
+struct AnyPayload { int a = 1; };
 struct AnyMember {
   std::any number{5};
   std::any text{std::string("x")};
   std::any flag{true};
   std::any empty;
-  std::any other{2.5};
+  std::any other{AnyPayload{}};
 };
 struct RawNode {
   int v = 1;
@@ -130,6 +132,7 @@ class Parser {  // Types only the class itself can name.
   std::vector<State> stack_{State{}, State{}};
   Mode mode_ = on;
   Mode packed_ : 2;
+  std::atomic<Mode> level_{on};
   int count_ = 2;
 public:
   int open = 1;
@@ -321,7 +324,7 @@ def checks(prepared):
             'any.field("flag").field("bool_value").as<bool>(), "any holding a bool"); '
             'need(str(any.field("empty").field("kind")) == "empty", "empty any"); '
             'need(str(any.field("other").field("kind")) == "opaque" && '
-            '!str(any.field("other").field("type_name")).empty(), "any holding a double"); '
+            '!str(any.field("other").field("type_name")).empty(), "any holding a record"); '
             'const auto node = e.argument_snapshot(4); '
             'need(node.field("v").as<int>() == 1 && num(node.field("next")) != 0 && '
             'num(node.field("next")) == num(node.field("next_address")), "raw pointer"); '
@@ -351,8 +354,9 @@ def checks(prepared):
             'parser.field("stack_").size() == 2 && '
             'parser.field("stack_").at(1).field("depth").as<int>() == 3, "private nested type"); '
             'need(parser.field("mode_").as<int>() == 1 && parser.field("packed_").as<int>() == 1 && '
-            'parser.field("count_").as<int>() == 2 && parser.field("open").as<int>() == 1, '
-            '"private enumeration and bit-field"); '
+            'parser.field("count_").as<int>() == 2 && parser.field("open").as<int>() == 1 && '
+            'parser.field("level_").as<int>() == 1, '
+            '"private enumeration, bit-field and atomic"); '
             'need(str(e.result_snapshot().field("p").field("second")) == "x", "result by value"); '
             + receiver,
     }

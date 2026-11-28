@@ -314,6 +314,7 @@ void private_nested_types() {
               boxed.field("item").field("label").as<std::string>() == "four",
           "a private nested template specialization differs");
   require(value.field("mode_").as<int>() == 2, "a private enumeration bit-field differs");
+  require(value.field("gate_").as<int>() == 1, "an atomic of a private enumeration differs");
   require(value.field("level_").as<int>() == 2, "an unscoped enumeration bit-field differs");
   require(value.field("flag_").as<bool>() && !value.field("off_").as<bool>(),
           "a bool bit-field differs");

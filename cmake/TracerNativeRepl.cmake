@@ -989,6 +989,23 @@ function(tracer_add_native_repl)
           --require-gcc)
       set_tests_properties(native_repl_capture_abi_values_gcc PROPERTIES TIMEOUT 900
         SKIP_RETURN_CODE 77)
+      # Value types of the standard library in automatic capture (issue #176): chrono, complex,
+      # bitset, atomic, reference_wrapper, function, error_code, exception_ptr, thread::id,
+      # filesystem::path and std::any, on the direct and the prepared route. The test builds its
+      # fixture with the project compiler and, in the second test, with a GCC (skipped, exit 77,
+      # without one).
+      add_test(NAME native_repl_capture_std_values
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/repl_capture_std_values.py"
+          --repl $<TARGET_FILE:clang-tracer-repl> --server $<TARGET_FILE:clang-tracer-server>
+          --agent $<TARGET_FILE:clang_tracer_agent> --compiler "${CMAKE_CXX_COMPILER}")
+      set_tests_properties(native_repl_capture_std_values PROPERTIES TIMEOUT 900)
+      add_test(NAME native_repl_capture_std_values_gcc
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/repl_capture_std_values.py"
+          --repl $<TARGET_FILE:clang-tracer-repl> --server $<TARGET_FILE:clang-tracer-server>
+          --agent $<TARGET_FILE:clang_tracer_agent> --compiler "${_unnamed_receiver_gcc}"
+          --require-gcc)
+      set_tests_properties(native_repl_capture_std_values_gcc PROPERTIES TIMEOUT 900
+        SKIP_RETURN_CODE 77)
       # The direct and the prepared capture route decode the same records to the same values, and
       # a header that lays a record out differently from the target is not read (issue #178).
       add_test(NAME native_repl_capture_route_parity
