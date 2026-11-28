@@ -447,6 +447,156 @@ void verify_context_schema_roundtrip() {
               text(element, "alternatives") == "int i; float f",
           "union in a container lost its bytes or alternatives");
 
+  // Value types of the standard library (issue #176): the generated codec reads each one
+  // through its public interface, and the generated schema describes what it writes.
+  register_schema<generic_payload::Standard>(
+      receiver, 11, context_schema_generated::generic_standard_descriptor,
+      context_schema_generated::generic_standard_root,
+      context_schema_generated::generic_standard_state,
+      context_schema_generated::generic_standard_scope,
+      context_schema_generated::generic_standard_lineage,
+      context_schema_generated::generic_standard_roles,
+      context_schema_generated::generic_standard_role_count);
+  generic_payload::Standard standard;
+  std::array<std::byte, 4096> standard_storage{};
+  BoundedProtoWriter standard_writer(standard_storage);
+  EncodeBudget standard_budget;
+  require(encode_generic_payload_root(standard_writer, standard, standard_budget),
+          "standard value payload encode failed");
+  auto standard_bytes = standard_writer.finish();
+  StateAttachmentView standard_attachment{11, standard_bytes};
+  auto standard_event = receiver.decode_event(
+      ::tracer::compat::span<const StateAttachmentView>(&standard_attachment, 1));
+  require(bool(standard_event), "standard value payload decode failed");
+  const auto &standard_root = *standard_event->states[0].message();
+  const auto &standard_message =
+      reflection(standard_root)->GetMessage(standard_root, field(standard_root, "value"));
+  const auto sub = [](const google::protobuf::Message &m,
+                      const char *name) -> const google::protobuf::Message & {
+    const auto *member = field(m, name);
+    require(member && member->cpp_type() ==
+                          google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE,
+            name);
+    return reflection(m)->GetMessage(m, member);
+  };
+  const auto std_part = [&](const char *name) -> const google::protobuf::Message & {
+    return sub(standard_message, name);
+  };
+  const auto i64 = [](const google::protobuf::Message &m, const char *name) {
+    return reflection(m)->GetInt64(m, field(m, name));
+  };
+  const auto u64 = [](const google::protobuf::Message &m, const char *name) {
+    return reflection(m)->GetUInt64(m, field(m, name));
+  };
+  const auto i32 = [](const google::protobuf::Message &m, const char *name) {
+    return reflection(m)->GetInt32(m, field(m, name));
+  };
+  const auto flag = [](const google::protobuf::Message &m, const char *name) {
+    return reflection(m)->GetBool(m, field(m, name));
+  };
+  const auto str = [](const google::protobuf::Message &m, const char *name) {
+    return reflection(m)->GetString(m, field(m, name));
+  };
+  const auto &elapsed = std_part("elapsed");
+  require(i64(elapsed, "count") == -1500 && i64(elapsed, "period_num") == 1 &&
+              i64(elapsed, "period_den") == 1000,
+          "duration lost its count, its sign or its period");
+  const auto &minutes = std_part("minutes");
+  require(reflection(minutes)->GetDouble(minutes, field(minutes, "count")) == 2.5 &&
+              i64(minutes, "period_num") == 60 && i64(minutes, "period_den") == 1,
+          "duration lost its floating-point count or its period");
+  const auto &wall = std_part("wall");
+  const auto &wall_since = sub(wall, "time_since_epoch");
+  using WallPeriod = std::chrono::system_clock::duration::period;
+  require(str(wall, "clock") == "std::chrono::system_clock" &&
+              i64(wall_since, "count") == standard.wall.time_since_epoch().count() &&
+              i64(wall_since, "count") * WallPeriod::num == 100 * WallPeriod::den &&
+              i64(wall_since, "period_num") == WallPeriod::num &&
+              i64(wall_since, "period_den") == WallPeriod::den,
+          "system clock time point is not its clock and the time since the epoch");
+  const auto &steady = std_part("steady");
+  require(str(steady, "clock") == "std::chrono::steady_clock" &&
+              i64(sub(steady, "time_since_epoch"), "count") ==
+                  standard.steady.time_since_epoch().count(),
+          "steady clock time point does not name its clock");
+  const auto &z = std_part("z");
+  require(reflection(z)->GetDouble(z, field(z, "real")) == 1.0 &&
+              reflection(z)->GetDouble(z, field(z, "imag")) == -2.0,
+          "complex number lost a part");
+  const auto &flags = std_part("flags");
+  require(u64(flags, "size") == 16 && str(flags, "bytes") == std::string("\x05\x00", 2) &&
+              u64(flags, "value") == 5,
+          "bitset lost its size, its leading zeroes or its value");
+  const auto &many = std_part("many");
+  std::string many_bytes(17, '\0');
+  many_bytes[0] = 1;
+  many_bytes[8] = 1;
+  many_bytes[16] = 2;
+  require(u64(many, "size") == 130 && str(many, "bytes") == many_bytes &&
+              field(many, "value") == nullptr,
+          "bitset wider than 64 bits lost a bit");
+  require(reflection(standard_message)->GetInt32(standard_message,
+                                                 field(standard_message, "counter")) == 5 &&
+              flag(standard_message, "ready") &&
+              reflection(standard_message)
+                      ->GetEnumValue(standard_message, field(standard_message, "mode")) == 1,
+          "atomic was not loaded");
+  const auto target_address = reinterpret_cast<std::uintptr_t>(&standard.target);
+  require(u64(standard_message, "current") == target_address &&
+              u64(standard_message, "ref") == target_address,
+          "atomic pointer or reference wrapper is not the address it refers to");
+  const auto &callback = std_part("callback");
+  require(!flag(callback, "empty") && str(callback, "signature") == "int (int)" &&
+              str(callback, "target_type") == "unavailable",
+          "function wrapper is not reported as holding a target");
+  const auto &nothing = std_part("nothing");
+  require(flag(nothing, "empty") && str(nothing, "signature") == "void ()" &&
+              str(nothing, "target_type").empty(),
+          "empty function wrapper is not reported as empty");
+  const auto &generic_error = std_part("error");
+  require(i32(generic_error, "value") == static_cast<int>(std::errc::invalid_argument) &&
+              str(generic_error, "category") == "generic" &&
+              u64(generic_error, "category_address") ==
+                  reinterpret_cast<std::uintptr_t>(&std::generic_category()),
+          "error code lost its value or its category");
+  const auto &system_error = std_part("system");
+  require(i32(system_error, "value") == 5 && str(system_error, "category") == "system",
+          "system error code lost its category");
+  const auto &own_error = std_part("own");
+  require(i32(own_error, "value") == 7 && str(own_error, "category") == "unknown" &&
+              u64(own_error, "category_address") ==
+                  reinterpret_cast<std::uintptr_t>(&generic_payload::own_category),
+          "error code of a category of the program is not identified by its address");
+  const auto &condition = std_part("condition");
+  require(i32(condition, "value") == static_cast<int>(std::errc::timed_out) &&
+              str(condition, "category") == "generic",
+          "error condition lost its value or its category");
+  require(flag(std_part("no_failure"), "null") && !flag(std_part("failure"), "null"),
+          "exception pointer does not say whether it refers to an exception");
+  const auto &nobody = std_part("nobody");
+  const auto &owner = std_part("owner");
+  require(!flag(nobody, "is_thread") && flag(owner, "is_thread") &&
+              str(owner, "bytes") ==
+                  std::string(reinterpret_cast<const char *>(&standard.owner),
+                              sizeof(standard.owner)) &&
+              str(owner, "bytes") != str(nobody, "bytes"),
+          "thread id lost its identity");
+  const auto optional_value = [&](const google::protobuf::Message &any, const char *name)
+      -> const google::protobuf::Message & { return sub(any, name); };
+  const auto &real = std_part("real");
+  const auto &real_value = optional_value(real, "float_value");
+  require(str(real, "kind") == "double" &&
+              reflection(real_value)->GetDouble(real_value, field(real_value, "value")) == 1.5,
+          "any of a double lost its value");
+  require(!reflection(real)->HasField(real, field(real, "int_value")) &&
+              !reflection(real)->HasField(real, field(real, "signed_value")),
+          "any of a double has more than one value");
+  const auto *history = field(standard_message, "history");
+  require(reflection(standard_message)->FieldSize(standard_message, history) == 2 &&
+              i64(reflection(standard_message)->GetRepeatedMessage(standard_message, history, 1),
+                  "count") == -2,
+          "container of durations lost an element");
+
   demo::RequestState request;
   request.request_id = "request-42";
   request.items.push_back({"book", 2});

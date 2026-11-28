@@ -624,6 +624,103 @@ struct EventCodec<T, std::enable_if_t<detail::has_reconstructed_record<T>::value
   }
 };
 
+// Value types of the standard library that capture stores as a few named parts (see
+// "Standard value types" in docs/native-repl.md). They are recognised by their interface, so
+// this header needs none of <chrono>, <complex> or <bitset>: a type that has EventRecord or
+// ReconstructedRecord is never taken for one of them.
+namespace detail {
+template <class T, class = void> struct has_event_record : std::false_type {};
+template <class T>
+struct has_event_record<T, std::void_t<decltype(EventRecord<T>::fields()),
+                                       decltype(EventRecord<T>::type_name)>>
+    : std::true_type {};
+template <class T>
+struct unmapped_class
+    : std::bool_constant<std::is_class_v<T> && !has_event_record<T>::value &&
+                         !has_reconstructed_record<T>::value> {};
+
+template <class T, class = void> struct is_duration : std::false_type {};
+template <class T>
+struct is_duration<T, std::void_t<typename T::rep, decltype(T::period::num),
+                                  decltype(T::period::den),
+                                  decltype(std::declval<const T &>().count())>>
+    : std::bool_constant<std::is_arithmetic_v<typename T::rep> &&
+                         std::is_constructible_v<T, typename T::rep> &&
+                         unmapped_class<T>::value> {};
+
+template <class T, class = void> struct is_time_point : std::false_type {};
+template <class T>
+struct is_time_point<T, std::void_t<typename T::clock, typename T::duration,
+                                    decltype(std::declval<const T &>().time_since_epoch())>>
+    : std::bool_constant<is_duration<typename T::duration>::value &&
+                         std::is_constructible_v<T, typename T::duration> &&
+                         unmapped_class<T>::value> {};
+
+template <class T, class = void> struct is_complex : std::false_type {};
+template <class T>
+struct is_complex<T, std::void_t<typename T::value_type,
+                                 decltype(std::declval<const T &>().real()),
+                                 decltype(std::declval<const T &>().imag())>>
+    : std::bool_constant<
+          std::is_floating_point_v<typename T::value_type> &&
+          std::is_constructible_v<T, typename T::value_type, typename T::value_type> &&
+          unmapped_class<T>::value> {};
+
+template <class T, class = void> struct is_bitset : std::false_type {};
+template <class T>
+struct is_bitset<T, std::void_t<typename T::reference, decltype(std::declval<T &>().flip()),
+                                decltype(std::declval<const T &>().to_ullong()),
+                                decltype(std::declval<const T &>().test(std::size_t{})),
+                                decltype(std::declval<T &>().set(std::size_t{}))>>
+    : std::bool_constant<std::is_default_constructible_v<T> && unmapped_class<T>::value> {};
+} // namespace detail
+
+// std::chrono::duration: `count` in the representation of the type, and the period it
+// counts, period_num / period_den seconds. The period must be the one of T: a conversion
+// to another period is a duration_cast the caller writes on the value.
+template <class T> struct EventCodec<T, std::enable_if_t<detail::is_duration<T>::value>> {
+  static T decode(const EventValue &value) {
+    if (value.field("period_num").template as<std::int64_t>() !=
+            static_cast<std::int64_t>(T::period::num) ||
+        value.field("period_den").template as<std::int64_t>() !=
+            static_cast<std::int64_t>(T::period::den))
+      throw std::invalid_argument("event duration has another period than the requested type");
+    return T(value.field("count").template as<typename T::rep>());
+  }
+};
+
+// std::chrono::time_point: `clock` names its clock and `time_since_epoch` is a duration.
+// The clock of T is not compared: only the caller knows whether the local clock means the
+// same as the clock of the target.
+template <class T> struct EventCodec<T, std::enable_if_t<detail::is_time_point<T>::value>> {
+  static T decode(const EventValue &value) {
+    return T(value.field("time_since_epoch").template as<typename T::duration>());
+  }
+};
+
+// std::complex: `real` and `imag`.
+template <class T> struct EventCodec<T, std::enable_if_t<detail::is_complex<T>::value>> {
+  static T decode(const EventValue &value) {
+    return T(value.field("real").template as<typename T::value_type>(),
+             value.field("imag").template as<typename T::value_type>());
+  }
+};
+
+// std::bitset: `size` bits in `bytes`, bit i in bit i % 8 of byte i / 8.
+template <class T> struct EventCodec<T, std::enable_if_t<detail::is_bitset<T>::value>> {
+  static T decode(const EventValue &value) {
+    T result;
+    const auto bytes = value.field("bytes").template as<std::string>();
+    if (value.field("size").template as<std::uint64_t>() != result.size() ||
+        bytes.size() != (result.size() + 7) / 8)
+      throw std::invalid_argument("event bitset has another size than the requested type");
+    for (std::size_t i = 0; i < result.size(); ++i)
+      if ((static_cast<unsigned char>(bytes[i / 8]) >> (i % 8)) & 1)
+        result.set(i);
+    return result;
+  }
+};
+
 template <> struct EventCodec<std::monostate> {
   static std::monostate decode(const EventValue &value) {
     if (!value.fields().empty())
