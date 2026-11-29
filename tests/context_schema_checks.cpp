@@ -933,6 +933,386 @@ using History = std::vector<std::chrono::system_clock::time_point>;
           std::string(name) + " expected '" + reason + "', got '" + state.error + "'");
   }
 }
+
+// The containers of issue #175: multimap, multiset, unordered_multimap, unordered_multiset,
+// forward_list, valarray and the adaptors stack, queue and priority_queue.
+void verify_standard_container_schema(const std::vector<std::string> &arguments) {
+  const std::string source = R"cpp(
+#include <deque>
+#include <forward_list>
+#include <functional>
+#include <list>
+#include <map>
+#include <queue>
+#include <set>
+#include <stack>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <valarray>
+#include <vector>
+#include "tracer/context.hpp"
+namespace containers {
+struct Scope {};
+struct Rec {
+  int id = 0;
+  std::string name;
+  bool operator<(const Rec &other) const { return id < other.id; }
+};
+struct RecHash { std::size_t operator()(const Rec &r) const { return r.id; } };
+struct RecEqual { bool operator()(const Rec &a, const Rec &b) const { return a.id == b.id; } };
+template <class T> struct Allocator : std::allocator<T> {};
+template <class T> struct Held : std::deque<T> {};
+struct Biased {
+  int bias = 0;
+  bool operator()(int a, int b) const { return a + bias < b + bias; }
+};
+struct Every {
+  std::multimap<int, int> multimap;
+  std::multiset<int> multiset;
+  std::unordered_multimap<int, std::string> umultimap;
+  std::unordered_multiset<int> umultiset;
+  std::forward_list<int> forward;
+  std::valarray<double> valarray;
+  std::stack<int> stack;
+  std::stack<int, std::vector<int>> stack_vector;
+  std::stack<int, std::list<int>> stack_list;
+  std::queue<int> queue;
+  std::queue<int, std::list<int>> queue_list;
+  std::priority_queue<int> heap;
+  std::priority_queue<int, std::deque<int>, std::greater<int>> heap_deque;
+  std::priority_queue<int, std::vector<int>, Biased> heap_biased;
+  std::multimap<std::string, int> by_text;
+};
+struct Nested {
+  std::vector<std::forward_list<int>> lists;
+  std::map<int, std::stack<int>> by_key;
+};
+struct Records {
+  std::multimap<int, Rec> by_id;
+  std::forward_list<Rec> list;
+  std::stack<Rec> stacked;
+  std::multiset<Rec> sorted;
+  std::valarray<Rec> values;
+  std::vector<std::priority_queue<Rec>> heaps;
+};
+struct CustomStack { std::stack<int, Held<int>> bad; };
+struct QueueOnVector { std::queue<int, std::vector<int>> bad; };
+struct HeapOnList { std::priority_queue<int, std::list<int>> bad; };
+struct StackOnAllocator { std::stack<int, std::vector<int, Allocator<int>>> bad; };
+struct StackOfOther { std::stack<int, std::deque<long>> bad; };
+struct SetCompare { std::multiset<int, std::greater<int>> bad; };
+struct MapCompare { std::multimap<int, int, std::greater<int>> bad; };
+struct SetAllocator { std::multiset<int, std::less<int>, Allocator<int>> bad; };
+struct ListAllocator { std::forward_list<int, Allocator<int>> bad; };
+struct RecordKey { std::multimap<Rec, int> bad; };
+struct RecordHash { std::unordered_multiset<Rec, RecHash, RecEqual> bad; };
+struct OrdinaryState : tracer::shared_state<Scope> {
+  std::map<int, int> m;
+  std::set<int> s;
+  std::deque<int> d;
+  std::unordered_map<int, int> u;
+};
+struct MultimapState : tracer::shared_state<Scope> { std::multimap<int, int> m; };
+struct MultisetState : tracer::shared_state<Scope> { std::multiset<int> m; };
+struct UMultimapState : tracer::shared_state<Scope> { std::unordered_multimap<int, int> m; };
+struct UMultisetState : tracer::shared_state<Scope> { std::unordered_multiset<int> m; };
+struct ForwardState : tracer::shared_state<Scope> { std::forward_list<int> m; };
+struct ValarrayState : tracer::shared_state<Scope> { std::valarray<int> m; };
+struct StackState : tracer::shared_state<Scope> { std::stack<int> m; };
+struct QueueState : tracer::shared_state<Scope> { std::queue<int> m; };
+struct HeapState : tracer::shared_state<Scope> { std::priority_queue<int> m; };
+struct NestedState : tracer::shared_state<Scope> { std::vector<std::forward_list<int>> m; };
+}
+)cpp";
+  auto ast = clang::tooling::buildASTFromCodeWithArgs(source, arguments,
+                                                      "standard-container-schema-fixture.cc");
+  if (!ast || ast->getDiagnostics().hasErrorOccurred())
+    throw std::runtime_error("standard container fixture failed to parse");
+  auto &context = ast->getASTContext();
+  const auto check = [](bool ok, const std::string &what) {
+    if (!ok)
+      throw std::runtime_error("standard container schema: " + what);
+  };
+  const auto record = [&](const std::string &name) {
+    SchemaRecordFinder finder;
+    finder.name = "containers::" + name;
+    finder.TraverseDecl(context.getTranslationUnitDecl());
+    check(finder.record != nullptr, "fixture record missing: " + name);
+    return finder.record;
+  };
+  const auto family = [](const std::string &type) {
+    StateFamilyKey key;
+    key.source_lineage_id[0] = 0x7c;
+    key.cpp_state_type = type;
+    key.cpp_scope_type = "containers::Scope";
+    return key;
+  };
+  const auto type_of = [&](const char *name) {
+    return clang::QualType(record(name)->getTypeForDecl(), 0);
+  };
+  const auto build = [&](const char *name, CodecAccess access) {
+    return build_payload_schema(context, type_of(name), family(std::string("containers::") + name),
+                                {}, access);
+  };
+  const auto fields_of = [](const SchemaResult &built) -> const std::vector<SchemaField> & {
+    return built.record->root->fields[0].message->fields;
+  };
+  const auto named = [&](const std::vector<SchemaField> &fields,
+                         const char *name) -> const SchemaField & {
+    const auto found = std::find_if(fields.begin(), fields.end(),
+                                    [&](const auto &f) { return f.name == name; });
+    check(found != fields.end(), std::string("field missing: ") + name);
+    return *found;
+  };
+  const auto has_role = [](const SchemaResult &built, const std::string &entry) {
+    const auto &roles = built.record->container_roles;
+    return std::find(roles.begin(), roles.end(), entry) != roles.end();
+  };
+
+  // The role strings are what the receiver, the reader and the query understand.
+  for (const auto [role, kind] : std::initializer_list<std::pair<const char *, RoleClass>>{
+           {"vector", RoleClass::sequence},
+           {"multimap", RoleClass::map},
+           {"unordered_multimap", RoleClass::map},
+           {"multiset", RoleClass::sequence},
+           {"unordered_multiset", RoleClass::sequence},
+           {"forward_list", RoleClass::sequence},
+           {"valarray", RoleClass::sequence},
+           {"stack:deque", RoleClass::sequence},
+           {"stack:vector", RoleClass::sequence},
+           {"stack:list", RoleClass::sequence},
+           {"queue:deque", RoleClass::sequence},
+           {"queue:list", RoleClass::sequence},
+           {"priority_queue:vector", RoleClass::sequence},
+           {"priority_queue:deque", RoleClass::sequence},
+           {"array:4", RoleClass::array},
+           {"optional", RoleClass::optional},
+           // An adaptor names a container it may hold, and nothing else is a role.
+           {"stack:map", RoleClass::unknown},
+           {"stack:", RoleClass::unknown},
+           {"stack", RoleClass::unknown},
+           {"queue:vector", RoleClass::unknown},
+           {"priority_queue:list", RoleClass::unknown},
+           {"stack:stack", RoleClass::unknown},
+           {"vector:deque", RoleClass::unknown},
+           {"multimap:", RoleClass::unknown},
+           {"queue:vector:deque", RoleClass::unknown},
+           {"Stack:deque", RoleClass::unknown},
+           {"array", RoleClass::unknown},
+           {"", RoleClass::unknown}})
+    check(parse_container_role(role).kind == kind, std::string("role ") + role);
+  check(is_map_role("multimap") && is_map_role("unordered_multimap") && is_map_role("map") &&
+            !is_map_role("multiset") && !is_map_role("stack:deque"),
+        "map roles");
+  check(is_sequence_role("forward_list") && is_sequence_role("priority_queue:deque") &&
+            !is_sequence_role("multimap") && !is_sequence_role("optional") &&
+            is_container_role("optional") && !is_container_role("stack:"),
+        "sequence roles");
+  check(parse_container_role("stack:vector").underlying == "vector" &&
+            parse_container_role("vector").underlying.empty(),
+        "an adaptor's role names its container");
+
+  for (const auto access : {CodecAccess::public_members, CodecAccess::snapshot_members}) {
+    const auto every = build("Every", access);
+    check(bool(every), "containers rejected: " + every.error);
+    const auto &held = fields_of(every);
+    const std::pair<const char *, std::pair<SchemaKind, const char *>> expected[] = {
+        {"multimap", {SchemaKind::multimap, "multimap"}},
+        {"multiset", {SchemaKind::multiset, "multiset"}},
+        {"umultimap", {SchemaKind::unordered_multimap, "unordered_multimap"}},
+        {"umultiset", {SchemaKind::unordered_multiset, "unordered_multiset"}},
+        {"forward", {SchemaKind::forward_list, "forward_list"}},
+        {"valarray", {SchemaKind::valarray, "valarray"}},
+        {"stack", {SchemaKind::stack, "stack:deque"}},
+        {"stack_vector", {SchemaKind::stack, "stack:vector"}},
+        {"stack_list", {SchemaKind::stack, "stack:list"}},
+        {"queue", {SchemaKind::queue, "queue:deque"}},
+        {"queue_list", {SchemaKind::queue, "queue:list"}},
+        {"heap", {SchemaKind::priority_queue, "priority_queue:vector"}},
+        {"heap_deque", {SchemaKind::priority_queue, "priority_queue:deque"}},
+        {"heap_biased", {SchemaKind::priority_queue, "priority_queue:vector"}},
+        {"by_text", {SchemaKind::multimap, "multimap"}}};
+    for (const auto &[name, form] : expected) {
+      const auto &field = named(held, name);
+      check(field.kind == form.first && field.repeated && container_role(field) == form.second &&
+                has_role(every, "1." + std::to_string(field.number) + "=" + form.second),
+            std::string("form of ") + name + ": " + container_role(field));
+      check(parse_container_role(container_role(field)).kind != RoleClass::unknown,
+            std::string("role of ") + name + " is not understood");
+    }
+    // A map-like field is a repeated entry message, the same as map's, so that equal keys stay.
+    for (const char *name : {"multimap", "umultimap", "by_text"}) {
+      const auto &field = named(held, name);
+      check(field.key && field.value && !field.key->repeated, std::string(name) + " has no key");
+    }
+    check(named(held, "umultimap").key->kind == SchemaKind::signed_integer &&
+              named(held, "umultimap").value->kind == SchemaKind::string &&
+              named(held, "by_text").key->kind == SchemaKind::string,
+          "entry parts of a multimap");
+    // The sequences hold their element; an adaptor's element is the one of its container.
+    for (const char *name : {"multiset", "forward", "stack", "queue_list", "heap_deque"})
+      check(named(held, name).value && named(held, name).value->kind == SchemaKind::signed_integer,
+            std::string("element of ") + name);
+    check(named(held, "valarray").value->kind == SchemaKind::float64, "element of a valarray");
+    check(named(held, "stack_vector").underlying == SchemaKind::vector &&
+              named(held, "stack_list").underlying == SchemaKind::list &&
+              named(held, "queue").underlying == SchemaKind::deque,
+          "the container an adaptor holds");
+
+    // The descriptor: a multimap is a plain repeated message (a protobuf map would lose a
+    // duplicate key), and the others are repeated elements.
+    google::protobuf::FileDescriptorSet set;
+    check(set.ParseFromString(every.record->descriptor_set), "descriptor malformed");
+    google::protobuf::DescriptorPool pool;
+    for (const auto &f : set.file())
+      check(pool.BuildFile(f) != nullptr, "descriptor rejected by a pool");
+    const auto *root = pool.FindMessageTypeByName(every.record->root_type);
+    check(root != nullptr, "descriptor has no root");
+    const auto *value = root->FindFieldByNumber(1)->message_type();
+    for (const char *name : {"multimap", "umultimap", "by_text"}) {
+      const auto *field = value->FindFieldByNumber(named(held, name).number);
+      check(field && field->is_repeated() &&
+                field->type() == google::protobuf::FieldDescriptor::TYPE_MESSAGE &&
+                !field->message_type()->options().map_entry() &&
+                field->message_type()->field_count() == 2 &&
+                field->message_type()->FindFieldByNumber(1) &&
+                field->message_type()->FindFieldByNumber(2),
+            std::string("descriptor of ") + name);
+    }
+    for (const char *name : {"multiset", "forward", "valarray", "stack", "queue", "heap"}) {
+      const auto *field = value->FindFieldByNumber(named(held, name).number);
+      check(field && field->is_repeated() &&
+                field->type() != google::protobuf::FieldDescriptor::TYPE_MESSAGE,
+            std::string("descriptor of ") + name);
+    }
+    // The receiver accepts the roles of the schema and refuses a role it does not know.
+    const auto receiver_accepts = [&](std::vector<std::string> roles) {
+      ContextReceiver receiver(std::make_shared<ReceiverLedger>());
+      std::string error;
+      const bool ok = receiver.register_schema(1, set, every.record->root_type,
+                                               family("containers::Every"), &error, roles);
+      return std::make_pair(ok, error);
+    };
+    check(receiver_accepts(every.record->container_roles).first,
+          "the receiver refuses the roles of the schema: " +
+              receiver_accepts(every.record->container_roles).second);
+    const auto replaced = [&](const std::string &from, const std::string &to) {
+      auto roles = every.record->container_roles;
+      bool found = false;
+      for (auto &role : roles)
+        if (role.size() > from.size() &&
+            role.compare(role.size() - from.size() - 1, std::string::npos, "=" + from) == 0) {
+          role.replace(role.size() - from.size(), from.size(), to);
+          found = true;
+          break;
+        }
+      check(found, "role to replace is missing: " + from);
+      return roles;
+    };
+    for (const char *bad : {"stack:map", "stack:", "stack", "stack:stack", "queue:vector",
+                            "priority_queue:list", "stack:vector:deque", "forward_list:",
+                            "valarray:vector", "multimap:vector", "Multimap"}) {
+      const auto result = receiver_accepts(replaced("stack:vector", bad));
+      check(!result.first && result.second == "unknown container role",
+            std::string("the receiver accepted the role ") + bad + ": " + result.second);
+    }
+    // A role has to match the shape of its field: an entry role on an element field, and the
+    // other way round.
+    for (const auto &[from, to] : std::initializer_list<std::pair<const char *, const char *>>{
+             {"multiset", "multimap"}, {"stack:vector", "unordered_multimap"}})
+      check(!receiver_accepts(replaced(from, to)).first,
+            std::string("the receiver accepted ") + to + " for a " + from + " field");
+    // A role of the schema that left out one of the repeated fields is refused too.
+    auto missing = every.record->container_roles;
+    missing.erase(std::remove_if(missing.begin(), missing.end(),
+                                 [](const std::string &role) {
+                                   return role.size() > 8 &&
+                                          role.compare(role.size() - 8, 8, "multiset") == 0;
+                                 }),
+                  missing.end());
+    check(!receiver_accepts(missing).first,
+          "the receiver accepted a repeated field without a role");
+
+    // A container inside a container is wrapped, and its role sits under the outer one.
+    const auto nested = build("Nested", access);
+    check(bool(nested), "nested containers rejected: " + nested.error);
+    check(has_role(nested, "1.1=vector") && has_role(nested, "1.1/value=forward_list") &&
+              has_role(nested, "1.2=map") && has_role(nested, "1.2/value=stack:deque"),
+          "roles of nested containers");
+
+    // Records inside them are described and get codecs.
+    const auto records = build("Records", access);
+    check(bool(records), "containers of records rejected: " + records.error);
+    for (const char *name : {"by_id", "list", "stacked", "sorted", "values"}) {
+      const auto &field = named(fields_of(records), name);
+      const auto &element = *field.value;
+      check(element.kind == SchemaKind::message && element.message &&
+                element.message->cpp_type == "containers::Rec",
+            std::string("element of ") + name);
+    }
+    check(named(fields_of(records), "heaps").value->kind == SchemaKind::priority_queue &&
+              has_role(records, "1.6/value=priority_queue:vector"),
+          "a vector of priority queues");
+    for (const char *name : {"Every", "Nested", "Records"}) {
+      const auto codec = render_payload_codec_source(context, type_of(name), access);
+      check(bool(codec), std::string("codec generation failed for ") + name + ": " + codec.error);
+      check(std::string(name) != "Records" ||
+                codec.source.find("Codec<::containers::Rec>") != std::string::npos,
+            "a record held by a container has no codec");
+      auto codec_ast = clang::tooling::buildASTFromCodeWithArgs(
+          "#include \"context_codec.hpp\"\n" + source + codec.source, arguments,
+          "standard-container-codec-fixture.cc");
+      check(codec_ast && !codec_ast->getDiagnostics().hasErrorOccurred(),
+            std::string("generated codec did not compile for ") + name);
+    }
+
+    // What is not captured says so, and names the member.
+    const std::pair<const char *, const char *> refused[] = {
+        {"CustomStack", "unsupported adaptor container '"},
+        {"QueueOnVector", "unsupported adaptor container '"},
+        {"HeapOnList", "unsupported adaptor container '"},
+        {"StackOnAllocator", "unsupported adaptor container '"},
+        {"StackOfOther", "unsupported adaptor container '"},
+        {"SetCompare", "unsupported comparator/hash/equality specialization: bad"},
+        {"MapCompare", "unsupported map comparator/allocator: bad"},
+        {"SetAllocator", "unsupported container allocator: bad"},
+        {"ListAllocator", "unsupported container allocator: bad"},
+        {"RecordKey", "unsupported non-scalar map key: bad"},
+        {"RecordHash", "unsupported comparator/hash/equality specialization: bad"}};
+    for (const auto &[name, reason] : refused) {
+      const auto result = build(name, access);
+      // Every reason names the member, which is called `bad`.
+      check(!result && result.error.find(reason) != std::string::npos &&
+                result.error.size() >= 5 &&
+                result.error.compare(result.error.size() - 5, 5, ": bad") == 0,
+            std::string(name) + " expected '" + reason + "', got '" + result.error + "'");
+    }
+  }
+
+  // Retained shared state keeps the containers it had, and refuses the new ones with a reason
+  // that names the container and the member.
+  check(bool(build_state_schema(context, *record("OrdinaryState"),
+                                family("containers::OrdinaryState"))),
+        "the containers a state had are refused");
+  const std::pair<const char *, const char *> states[] = {
+      {"MultimapState", "std::multimap"},        {"MultisetState", "std::multiset"},
+      {"UMultimapState", "std::unordered_multimap"},
+      {"UMultisetState", "std::unordered_multiset"},
+      {"ForwardState", "std::forward_list"},     {"ValarrayState", "std::valarray"},
+      {"StackState", "std::stack"},              {"QueueState", "std::queue"},
+      {"HeapState", "std::priority_queue"},      {"NestedState", "std::forward_list"}};
+  for (const auto &[name, container] : states) {
+    const auto state = build_state_schema(context, *record(name),
+                                          family(std::string("containers::") + name));
+    const std::string reason = std::string("unsupported shared state member m") +
+                               (std::string(name) == "NestedState" ? "[]" : "") + ": " +
+                               container + " is captured in value snapshots and context "
+                                           "payloads only";
+    check(!state && state.error == reason,
+          std::string(name) + " expected '" + reason + "', got '" + state.error + "'");
+  }
+}
 } // namespace
 
 void verify_context_schema() {
@@ -1927,6 +2307,7 @@ struct PartialAllocator { int keep = 1; std::basic_string<char, std::char_traits
   assert(batch_ledger->retained_schema_bytes() == 0);
   verify_recursive_schema(arguments);
   verify_standard_value_schema(arguments);
+  verify_standard_container_schema(arguments);
   verify_context_schema_roundtrip();
   verify_partial_schema(arguments);
   verify_repeated_base_schema(arguments);

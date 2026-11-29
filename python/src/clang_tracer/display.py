@@ -11,6 +11,9 @@ from .context_values import state_values
 from .proto import context_transport_pb2 as cpb
 from .proto import tracer_pb2 as pb
 
+# The total of a truncation record whose container was cut before its size was known.
+UNKNOWN_TOTAL_ITEMS = 2**64 - 1
+
 
 def _safe(value: object) -> str:
     """Escape controls in data that may originate in a traced process."""
@@ -264,9 +267,15 @@ def _context(lines: _Lines, envelope: cpb.ContextEventEnvelope) -> None:
         for name, value in state_values(envelope, state):
             lines.add(name, f"= {value}", indent=3)
         for truncation in state.truncations:
+            # A std::forward_list is cut before its size is known: the total is the maximum.
+            total = (
+                "unknown"
+                if truncation.total_items == UNKNOWN_TOTAL_ITEMS
+                else truncation.total_items
+            )
             lines.add(
                 "truncation",
-                f"captured={truncation.captured_items}/{truncation.total_items} "
+                f"captured={truncation.captured_items}/{total} "
                 f"path_steps={len(truncation.path)}",
                 indent=3,
             )

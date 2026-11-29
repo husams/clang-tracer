@@ -16,8 +16,11 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -93,6 +96,420 @@ field(const google::protobuf::Message &m, const char *name) {
 const google::protobuf::Reflection *
 reflection(const google::protobuf::Message &m) {
   return m.GetReflection();
+}
+} // namespace
+
+namespace {
+// The containers of issue #175: the generated schema and codec of a record that holds them,
+// the order of what is stored, and the budgets that apply to them.
+void verify_standard_containers(ContextReceiver &receiver) {
+  register_schema<generic_payload::Containers>(
+      receiver, 13, context_schema_generated::generic_containers_descriptor,
+      context_schema_generated::generic_containers_root,
+      context_schema_generated::generic_containers_state,
+      context_schema_generated::generic_containers_scope,
+      context_schema_generated::generic_containers_lineage,
+      context_schema_generated::generic_containers_roles,
+      context_schema_generated::generic_containers_role_count);
+  const auto has_role = [](const std::string &role) {
+    for (std::size_t i = 0; i < context_schema_generated::generic_containers_role_count; ++i) {
+      const std::string entry = context_schema_generated::generic_containers_roles[i];
+      if (entry.size() > role.size() &&
+          entry.compare(entry.size() - role.size() - 1, std::string::npos, "=" + role) == 0)
+        return true;
+    }
+    return false;
+  };
+  for (const char *role :
+       {"multimap", "multiset", "unordered_multimap", "unordered_multiset", "forward_list",
+        "valarray", "stack:deque", "stack:vector", "stack:list", "queue:deque", "queue:list",
+        "priority_queue:vector", "priority_queue:deque", "vector"})
+    require(has_role(role), role);
+
+  generic_payload::Containers values;
+  std::vector<std::byte> storage(64 * 1024);
+  BoundedProtoWriter writer(storage);
+  EncodeBudget budget;
+  require(encode_generic_payload_root(writer, values, budget), "container payload encode failed");
+  auto bytes = writer.finish();
+  StateAttachmentView attachment{13, bytes};
+  auto event = receiver.decode_event(
+      ::tracer::compat::span<const StateAttachmentView>(&attachment, 1));
+  require(bool(event), "container payload decode failed");
+  const auto &root = *event->states[0].message();
+  const auto &message = reflection(root)->GetMessage(root, field(root, "value"));
+  const auto *r = reflection(message);
+  const auto size = [&](const char *name) {
+    const auto *member = field(message, name);
+    require(member && member->is_repeated(), name);
+    return r->FieldSize(message, member);
+  };
+  const auto ints = [&](const char *name) {
+    std::vector<int> out;
+    const auto *member = field(message, name);
+    for (int i = 0, n = size(name); i < n; ++i)
+      out.push_back(r->GetRepeatedInt32(message, member, i));
+    return out;
+  };
+  const auto entry = [&](const char *name, int index) -> const google::protobuf::Message & {
+    return r->GetRepeatedMessage(message, field(message, name), index);
+  };
+  // A multimap keeps its duplicate keys, ascending, equal keys in their stored order.
+  require(size("multimap") == 3, "multimap lost an entry");
+  const std::vector<std::pair<int, int>> expected_multimap{{0, 9}, {1, 2}, {1, 3}};
+  for (int i = 0; i < 3; ++i) {
+    const auto &item = entry("multimap", i);
+    require(reflection(item)->GetInt32(item, field(item, "key")) == expected_multimap[i].first &&
+                reflection(item)->GetInt32(item, field(item, "value")) ==
+                    expected_multimap[i].second,
+            "multimap entry");
+  }
+  require(ints("multiset") == (std::vector<int>{1, 1, 3}), "multiset");
+  // Unordered containers come in bucket order: compared as multisets.
+  require(size("umultimap") == 2, "unordered_multimap lost an entry");
+  std::multiset<std::pair<int, std::string>> umap;
+  for (int i = 0; i < 2; ++i) {
+    const auto &item = entry("umultimap", i);
+    umap.emplace(reflection(item)->GetInt32(item, field(item, "key")),
+                 reflection(item)->GetString(item, field(item, "value")));
+  }
+  require(umap == (std::multiset<std::pair<int, std::string>>{{1, "a"}, {1, "b"}}),
+          "unordered_multimap entries");
+  const auto uset = ints("umultiset");
+  require(std::multiset<int>(uset.begin(), uset.end()) == (std::multiset<int>{4, 4, 5}),
+          "unordered_multiset");
+  require(ints("forward") == (std::vector<int>{1, 2, 3}), "forward_list");
+  require(size("empty_forward") == 0, "empty forward_list");
+  require(ints("numbers") == (std::vector<int>{1, 2}), "valarray<int>");
+  require(size("reals") == 2 &&
+              r->GetRepeatedDouble(message, field(message, "reals"), 0) == 0.5 &&
+              r->GetRepeatedDouble(message, field(message, "reals"), 1) == -1.5,
+          "valarray<double>");
+  // The storage of an adaptor, as it is: the bottom of a stack and the front of a queue first.
+  require(ints("stack") == (std::vector<int>{1, 2, 3}), "stack<deque>");
+  require(ints("stack_vector") == (std::vector<int>{4, 5}), "stack<vector>");
+  require(ints("stack_list") == (std::vector<int>{6}), "stack<list>");
+  require(ints("queue") == (std::vector<int>{1, 2, 3}), "queue<deque>");
+  require(ints("queue_list") == (std::vector<int>{7, 8}), "queue<list>");
+  // A priority queue is its heap, not sorted and not in pop order.
+  const auto heap_order = [](auto &queue) {
+    const auto &storage = AdaptorStorage<std::decay_t<decltype(queue)>>::of(queue);
+    return std::vector<int>(storage.begin(), storage.end());
+  };
+  require(ints("heap") == heap_order(values.heap) && ints("heap").front() == 5 &&
+              ints("heap").size() == 3,
+          "priority_queue<vector>");
+  require(ints("heap_deque") == heap_order(values.heap_deque) && ints("heap_deque").front() == 2,
+          "priority_queue<deque, greater>");
+  // Descending orders the smallest first.
+  require(ints("heap_custom") == heap_order(values.heap_custom) &&
+              ints("heap_custom").front() == 1,
+          "priority_queue with a comparator class");
+  require(ints("heap_biased") == heap_order(values.heap_biased) &&
+              ints("heap_biased").size() == 3,
+          "priority_queue with a stateful comparator keeps its storage");
+  // Records inside them get their codecs.
+  require(size("by_record") == 2, "multimap of records");
+  for (int i = 0; i < 2; ++i) {
+    const auto &item = entry("by_record", i);
+    const auto &record = reflection(item)->GetMessage(item, field(item, "value"));
+    require(reflection(item)->GetInt32(item, field(item, "key")) == 1 &&
+                reflection(record)->GetInt32(record, field(record, "id")) == 10 + i &&
+                reflection(record)->GetString(record, field(record, "label")) ==
+                    (i ? "y" : "x"),
+            "multimap record entry");
+  }
+  require(size("records") == 2 && size("stacked") == 1, "records in forward_list and stack");
+  {
+    const auto &record = entry("records", 1);
+    require(reflection(record)->GetInt32(record, field(record, "id")) == 2 &&
+                reflection(record)->GetString(record, field(record, "label")) == "two",
+            "forward_list record");
+    const auto &top = entry("stacked", 0);
+    require(reflection(top)->GetString(top, field(top, "label")) == "three", "stack record");
+  }
+  // A container that holds a forward list is wrapped like any nested container.
+  require(size("nested") == 3, "vector of forward_list");
+  const std::vector<std::vector<int>> expected_nested{{1}, {}, {2, 3}};
+  for (int i = 0; i < 3; ++i) {
+    const auto &wrapper = entry("nested", i);
+    const auto *items = field(wrapper, "items");
+    std::vector<int> got;
+    for (int k = 0, n = reflection(wrapper)->FieldSize(wrapper, items); k < n; ++k)
+      got.push_back(reflection(wrapper)->GetRepeatedInt32(wrapper, items, k));
+    require(got == expected_nested[i], "nested forward_list");
+  }
+  // The query reads through the roles of the new containers the way it does for the old ones.
+  {
+    auto admitted = receiver.admitted_schemas();
+    const auto view = std::find_if(admitted.begin(), admitted.end(), [](const auto &schema) {
+      return schema.revision_id() == context_schema_generated::generic_containers_revision;
+    });
+    require(view != admitted.end(), "receiver did not expose the container schema");
+    const auto paths = tracer::context_query::discover_field_paths(*view);
+    std::string listed;
+    for (const auto &path : paths.paths)
+      listed += path + " ";
+    for (const char *path : {"value.records.id", "value.stacked.label", "value.by_record.label",
+                             "value.nested", "value.multimap", "value.heap_deque"})
+      require(::tracer::compat::contains(paths.paths, path),
+              (std::string("path not discovered: ") + path + " in " + listed).c_str());
+    const auto query = [&](const char *path) {
+      return tracer::context_query::query_field(root, *view, path);
+    };
+    require(query("value.records.id") == "[int32:1, int32:2]",
+            ("query of a forward_list of records: " + query("value.records.id")).c_str());
+    require(query("value.stacked.label") == "[string:\"three\"]",
+            ("query of a stack of records: " + query("value.stacked.label")).c_str());
+    // Both entries of the key are there.
+    require(query("value.by_record.label") == "[int32:1=string:\"x\", int32:1=string:\"y\"]",
+            ("query of a multimap: " + query("value.by_record.label")).c_str());
+    require(query("value.nested") == "[[int32:1], [], [int32:2, int32:3]]",
+            ("query of a vector of forward lists: " + query("value.nested")).c_str());
+  }
+  // Nothing was popped, copied away or changed.
+  require(values.stack.size() == 3 && values.stack.top() == 3 && values.queue.size() == 3 &&
+              values.queue.front() == 1 && values.queue.back() == 3 && values.heap.size() == 3 &&
+              values.heap.top() == 5 && values.forward.front() == 1 && values.numbers.size() == 2,
+          "encoding changed a container");
+
+  // The path of a truncation inside a map names the entry by its key. Two entries of a multimap
+  // can share a key, so a multimap names the entry by its index.
+  struct Paths {
+    std::vector<std::vector<CapturePathStep>> paths;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> counts;
+    static bool record(void *context, ::tracer::compat::span<const EncodeBudget::PathStep> path,
+                       std::uint64_t total, std::uint64_t captured) noexcept {
+      auto &self = *static_cast<Paths *>(context);
+      self.paths.emplace_back(path.begin(), path.end());
+      self.counts.emplace_back(total, captured);
+      return true;
+    }
+  };
+  const auto cut_paths = [](const auto &container) {
+    Paths recorded;
+    EncodeBudget limited;
+    limited.max_items = 2;
+    limited.truncation = &Paths::record;
+    limited.truncation_context = &recorded;
+    std::vector<std::byte> out(1024);
+    BoundedProtoWriter w(out);
+    require(encode_value(w, 1, container, limited), "a map of cut values was refused");
+    return recorded;
+  };
+  const auto ends_with = [](const std::vector<CapturePathStep> &path, CapturePathSelector selector,
+                            std::uint64_t number) {
+    return path.size() == 3 && path[0].selector == CapturePathSelector::field_number &&
+           path[0].number == 1 && path[1].selector == selector && path[1].number == number &&
+           path[2].selector == CapturePathSelector::field_number && path[2].number == 2;
+  };
+  {
+    const std::multimap<int, std::vector<int>> duplicate{{1, {1, 2, 3}}, {1, {4, 5, 6}}};
+    const auto multi = cut_paths(duplicate);
+    require(multi.paths.size() == 2 && ends_with(multi.paths[0], CapturePathSelector::list_index, 0) &&
+                ends_with(multi.paths[1], CapturePathSelector::list_index, 1) &&
+                multi.counts[0] == std::make_pair(std::uint64_t{3}, std::uint64_t{2}),
+            "the cut values of a multimap with a duplicate key are not named by their entries");
+    const std::unordered_multimap<int, std::vector<int>> unordered{{2, {7, 8, 9}}};
+    const auto hashed = cut_paths(unordered);
+    require(hashed.paths.size() == 1 &&
+                ends_with(hashed.paths[0], CapturePathSelector::list_index, 0),
+            "the cut value of an unordered_multimap is not named by its entry");
+    // A map still names the entry by its key.
+    const auto ordered = cut_paths(std::map<int, std::vector<int>>{{1, {1, 2, 3}}, {5, {4, 5, 6}}});
+    require(ordered.paths.size() == 2 &&
+                ends_with(ordered.paths[0], CapturePathSelector::signed_key, 0) &&
+                ordered.paths[0][1].signed_value == 1 &&
+                ends_with(ordered.paths[1], CapturePathSelector::signed_key, 0) &&
+                ordered.paths[1][1].signed_value == 5,
+            "a map does not name a cut value by its key");
+    const auto keyed = cut_paths(std::unordered_map<unsigned, std::vector<int>>{{9, {1, 2, 3}}});
+    require(keyed.paths.size() == 1 && keyed.paths[0][1].selector == CapturePathSelector::unsigned_key &&
+                keyed.paths[0][1].number == 9,
+            "an unordered_map does not name a cut value by its key");
+  }
+  {
+    // The receiver resolves those paths against the schema of a record that holds them.
+    Paths recorded;
+    EncodeBudget limited;
+    limited.max_items = 2;
+    limited.truncation = &Paths::record;
+    limited.truncation_context = &recorded;
+    std::vector<std::byte> out(64 * 1024);
+    BoundedProtoWriter w(out);
+    require(encode_generic_payload_root(w, values, limited), "a cut container record was refused");
+    const auto cut_bytes = w.finish();
+    std::vector<CaptureLimitView> views;
+    for (std::size_t i = 0; i < recorded.paths.size(); ++i)
+      views.push_back({::tracer::compat::span<const CapturePathStep>(recorded.paths[i].data(),
+                                                                     recorded.paths[i].size()),
+                       recorded.counts[i].first, recorded.counts[i].second});
+    // [root value, member, entry index, value of the entry] for each of the two multimaps.
+    std::size_t indexed = 0;
+    for (const auto &path : recorded.paths)
+      if (path.size() == 4 && path[2].selector == CapturePathSelector::list_index &&
+          path[3].selector == CapturePathSelector::field_number && path[3].number == 2)
+        ++indexed;
+    require(indexed == 4, "the record's multimaps did not record an entry index");
+    StateAttachmentView cut_attachment{
+        13, cut_bytes, ::tracer::compat::span<const CaptureLimitView>(views.data(), views.size())};
+    std::string cut_error;
+    require(bool(receiver.decode_event(
+                ::tracer::compat::span<const StateAttachmentView>(&cut_attachment, 1), &cut_error)),
+            ("the receiver refused the truncation paths: " + cut_error).c_str());
+  }
+
+  // The same bytes as the container an adaptor holds.
+  const auto written = [](const auto &value, EncodeBudget &limits) {
+    std::vector<std::byte> out(4096);
+    BoundedProtoWriter w(out);
+    require(encode_value(w, 1, value, limits), "encode");
+    const auto done = w.finish();
+    return std::vector<std::byte>(done.begin(), done.end());
+  };
+  {
+    EncodeBudget a, b;
+    require(written(values.stack, a) == written(std::deque<int>{1, 2, 3}, b),
+            "a stack is not written as its deque");
+    EncodeBudget c, d;
+    require(written(values.stack_vector, c) == written(std::vector<int>{4, 5}, d),
+            "a stack is not written as its vector");
+  }
+
+  // A forward list is walked once, never counted: a list over the element limit is cut, and the
+  // record says its total is unknown. Without a way to say so the capture fails.
+  struct Cut {
+    bool called = false;
+    std::uint64_t total = 0, captured = 0;
+    std::uint32_t field = 0;
+    static bool record(void *context, ::tracer::compat::span<const EncodeBudget::PathStep> path,
+                       std::uint64_t total, std::uint64_t captured) noexcept {
+      auto &self = *static_cast<Cut *>(context);
+      self.called = true;
+      self.total = total;
+      self.captured = captured;
+      if (!path.empty())
+        self.field = static_cast<std::uint32_t>(path.back().number);
+      return true;
+    }
+  };
+  const std::forward_list<int> three{1, 2, 3};
+  {
+    Cut cut;
+    EncodeBudget limited;
+    limited.max_items = 2;
+    limited.truncation = &Cut::record;
+    limited.truncation_context = &cut;
+    std::vector<std::byte> out(256);
+    BoundedProtoWriter w(out);
+    require(encode_value(w, 7, three, limited), "a cut forward list was refused");
+    require(cut.called && cut.total == kUnknownTotalItems && cut.captured == 2 && cut.field == 7 &&
+                limited.items == 2,
+            "the cut of a forward list did not record an unknown total");
+    // The receiver accepts a record with that total.
+    require(kUnknownTotalItems > cut.captured, "the unknown total is above any count");
+  }
+  {
+    EncodeBudget limited;
+    limited.max_items = 2;
+    std::vector<std::byte> out(256);
+    BoundedProtoWriter w(out);
+    require(!encode_value(w, 7, three, limited) && limited.failure &&
+                std::string(limited.failure).find("total is unknown") != std::string::npos &&
+                limited.limit_hit == EncodeBudget::Limit::elements,
+            "a cut forward list without a callback was not refused with the reason");
+  }
+  {
+    Cut cut;
+    EncodeBudget fits;
+    fits.max_items = 3;
+    fits.truncation = &Cut::record;
+    fits.truncation_context = &cut;
+    std::vector<std::byte> out(256);
+    BoundedProtoWriter w(out);
+    require(encode_value(w, 7, three, fits) && !cut.called && fits.items == 3,
+            "a forward list at the limit was cut");
+    EncodeBudget empty;
+    empty.max_items = 0;
+    BoundedProtoWriter e(out);
+    require(encode_value(e, 7, std::forward_list<int>{}, empty),
+            "an empty forward list needs no room");
+    EncodeBudget none;
+    none.max_items = 0;
+    none.truncation = &Cut::record;
+    none.truncation_context = &cut;
+    BoundedProtoWriter n(out);
+    require(encode_value(n, 7, three, none) && cut.called && cut.captured == 0 &&
+                cut.total == kUnknownTotalItems,
+            "a limit of zero keeps no element");
+  }
+  {
+    // The element budget of the whole capture applies to a walk as it does to a size.
+    EncodeBudget tight;
+    tight.limits.items = 2;
+    std::vector<std::byte> out(256);
+    BoundedProtoWriter w(out);
+    require(!encode_value(w, 7, three, tight) && tight.failure &&
+                std::string(tight.failure) == "snapshot exceeds element budget",
+            "a forward list overran the element budget");
+  }
+
+  // A valarray in checked mode: its storage is verified before it is read.
+  struct Checked {
+    static std::vector<std::pair<const void *, std::size_t>> &calls() {
+      static std::vector<std::pair<const void *, std::size_t>> value;
+      return value;
+    }
+    static bool &allow() {
+      static bool value = true;
+      return value;
+    }
+    static bool readable(const void *data, std::size_t size, std::size_t) noexcept {
+      calls().emplace_back(data, size);
+      return allow();
+    }
+  };
+  {
+    const std::valarray<int> two{7, 9};
+    EncodeBudget checked;
+    checked.max_items = 4;
+    checked.readable = &Checked::readable;
+    std::vector<std::byte> out(256);
+    Checked::calls().clear();
+    Checked::allow() = true;
+    BoundedProtoWriter w(out);
+    require(encode_value(w, 1, two, checked) && Checked::calls().size() == 1 &&
+                Checked::calls()[0].first == std::addressof(two[0]) &&
+                Checked::calls()[0].second == 2 * sizeof(int),
+            "a checked valarray did not verify its storage");
+    Checked::calls().clear();
+    Checked::allow() = false;
+    BoundedProtoWriter denied(out);
+    require(!encode_value(denied, 1, two, checked), "an unreadable valarray was captured");
+    Checked::calls().clear();
+    Checked::allow() = true;
+    EncodeBudget small = checked;
+    small.max_items = 1;
+    small.cut = nullptr;
+    BoundedProtoWriter large(out);
+    require(!encode_value(large, 1, two, small) && Checked::calls().empty() && small.cut &&
+                std::string(small.cut).find("valarray") != std::string::npos,
+            "a valarray over the limit was read");
+    BoundedProtoWriter none(out);
+    require(encode_value(none, 1, std::valarray<int>{}, checked) && Checked::calls().empty(),
+            "an empty valarray was checked");
+    // An adaptor on a vector is checked as the vector; one on a deque reads no checked memory.
+    const std::stack<int, std::vector<int>> on_vector(std::vector<int>{1, 2});
+    BoundedProtoWriter held(out);
+    require(encode_value(held, 1, on_vector, checked) && Checked::calls().size() == 1 &&
+                Checked::calls()[0].second == 2 * sizeof(int),
+            "a stack on a vector was not checked as the vector");
+    Checked::calls().clear();
+    Checked::allow() = false;
+    BoundedProtoWriter refused(out);
+    require(!encode_value(refused, 1, on_vector, checked), "an unreadable stack was captured");
+    Checked::allow() = true;
+  }
 }
 } // namespace
 
@@ -818,6 +1235,8 @@ void verify_context_schema_roundtrip() {
     require(!exact.cut && exact.written.units == units_of(source),
             "a string that fills the cap exactly is not cut");
   }
+
+  verify_standard_containers(receiver);
 
   demo::RequestState request;
   request.request_id = "request-42";

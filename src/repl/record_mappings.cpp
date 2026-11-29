@@ -1,5 +1,6 @@
 #include <clang/Basic/Version.h>
 #include "record_mappings.hpp"
+#include "../context_schema.hpp"
 #include "../record_factory.hpp"
 #include "../snapshot_members.hpp"
 
@@ -333,14 +334,48 @@ class Generator {
                    "standard traits and allocator has an automatic string codec";
           return false;
         }
-        const bool map = simple == "map" || simple == "unordered_map";
-        if (map || simple == "vector" || simple == "array" || simple == "list" ||
-            simple == "deque" || simple == "set" || simple == "unordered_set" ||
-            simple == "optional") {
+        // The containers capture admits, from the table the schema builder uses, and
+        // std::optional: the element, or the key and the value, must have a codec.
+        using tracer::context_engine::ContainerShape;
+        using tracer::context_engine::standard_container;
+        const auto* container = standard_container("std::" + simple);
+        const bool map = container && container->shape == ContainerShape::map;
+        if (container || simple == "optional") {
           for (unsigned i = 0; i < (map ? 2U : 1U); ++i) {
             if (args.size() <= i || args[i].getKind() != clang::TemplateArgument::Type ||
                 !supported(args[i].getAsType(), reason, depth + 1, waiting_for_field)) {
               return false;
+            }
+          }
+          if (container && container->shape == ContainerShape::adaptor) {
+            // The storage is decoded as the container the adaptor holds.
+            const auto* held =
+                args.size() > 1 && args[1].getKind() == clang::TemplateArgument::Type
+                    ? llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(
+                          args[1].getAsType()->getAsCXXRecordDecl())
+                    : nullptr;
+            const auto* admitted =
+                held && held->getSpecializedTemplate()->getQualifiedNameAsString().rfind(
+                            "std::", 0) == 0
+                    ? standard_container("std::" + held->getSpecializedTemplate()->getNameAsString())
+                    : nullptr;
+            if (!admitted || admitted->shape != ContainerShape::sequence ||
+                !(container->containers & tracer::context_engine::container_bit(admitted->kind))) {
+              reason = "std::" + simple + " holds a container with no automatic codec";
+              return false;
+            }
+            if (simple == "priority_queue") {
+              const auto* compare =
+                  args.size() > 2 && args[2].getKind() == clang::TemplateArgument::Type
+                      ? args[2].getAsType()->getAsCXXRecordDecl()
+                      : nullptr;
+              compare = compare ? compare->getDefinition() : nullptr;
+              if (!compare || compare->isLambda() || !compare->isEmpty() ||
+                  !compare->hasDefaultConstructor()) {
+                reason = "std::priority_queue with a stateful comparator has no automatic "
+                         "codec: its comparator state is not captured (issue #174)";
+                return false;
+              }
             }
           }
           return true;

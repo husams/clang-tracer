@@ -1,19 +1,23 @@
 #ifndef CLANG_TRACER_REPL_EVENT_VALUE_HPP
 #define CLANG_TRACER_REPL_EVENT_VALUE_HPP
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <forward_list>
 #include <limits>
 #include <list>
 #include <map>
 #include <memory>
 #include <new>
 #include <optional>
+#include <queue>
 #include <set>
+#include <stack>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,6 +26,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <valarray>
 #include <variant>
 #include <vector>
 
@@ -1027,6 +1032,142 @@ struct EventCodec<std::unordered_set<T, Hash, Equal, Allocator>> {
     for (const auto &item : value.elements())
       if (!result.insert(item.template as<T>()).second)
         throw std::invalid_argument("duplicate event set member");
+    return result;
+  }
+};
+
+namespace detail {
+// Runs one conversion of entry `index` of a container and names the entry in what it throws.
+template <class Convert>
+void with_entry(const char *container, std::size_t index, Convert &&convert) {
+  const auto where = [&](const std::exception &error) {
+    return std::string("event ") + container + " entry " + std::to_string(index) + ": " +
+           error.what();
+  };
+  try {
+    convert();
+  } catch (const std::out_of_range &error) {
+    throw std::out_of_range(where(error));
+  } catch (const std::invalid_argument &error) {
+    throw std::invalid_argument(where(error));
+  } catch (const std::exception &error) {
+    throw std::runtime_error(where(error));
+  }
+}
+
+// The storage of a standard container adaptor is its protected member `c`. A pointer to it is
+// formed in a derived class; no derived object exists.
+template <class Adaptor> struct adaptor_storage : Adaptor {
+  using Container = typename Adaptor::container_type;
+  static Container &of(Adaptor &adaptor) noexcept {
+    static_assert(std::is_same_v<decltype(&adaptor_storage::c), Container Adaptor::*>,
+                  "adaptor storage is the standard protected member c");
+    return adaptor.*(&adaptor_storage::c);
+  }
+};
+} // namespace detail
+
+// The captured order is kept: equal keys stay in the order they were stored, so each entry goes
+// in at the end.
+template <class K, class V, class Compare, class Allocator>
+struct EventCodec<std::multimap<K, V, Compare, Allocator>> {
+  static std::multimap<K, V, Compare, Allocator> decode(const EventValue &value) {
+    std::multimap<K, V, Compare, Allocator> result;
+    std::size_t index = 0;
+    for (const auto &item : value.elements()) {
+      detail::with_entry("multimap", index++, [&] {
+        result.emplace_hint(result.end(), item.field("key").template as<K>(),
+                            item.field("value").template as<V>());
+      });
+    }
+    return result;
+  }
+};
+template <class K, class V, class Hash, class Equal, class Allocator>
+struct EventCodec<std::unordered_multimap<K, V, Hash, Equal, Allocator>> {
+  static std::unordered_multimap<K, V, Hash, Equal, Allocator> decode(const EventValue &value) {
+    std::unordered_multimap<K, V, Hash, Equal, Allocator> result;
+    std::size_t index = 0;
+    for (const auto &item : value.elements()) {
+      detail::with_entry("unordered_multimap", index++, [&] {
+        result.emplace(item.field("key").template as<K>(), item.field("value").template as<V>());
+      });
+    }
+    return result;
+  }
+};
+template <class T, class Compare, class Allocator>
+struct EventCodec<std::multiset<T, Compare, Allocator>> {
+  static std::multiset<T, Compare, Allocator> decode(const EventValue &value) {
+    std::multiset<T, Compare, Allocator> result;
+    std::size_t index = 0;
+    for (const auto &item : value.elements()) {
+      detail::with_entry("multiset", index++, [&] {
+        result.emplace_hint(result.end(), item.template as<T>());
+      });
+    }
+    return result;
+  }
+};
+template <class T, class Hash, class Equal, class Allocator>
+struct EventCodec<std::unordered_multiset<T, Hash, Equal, Allocator>> {
+  static std::unordered_multiset<T, Hash, Equal, Allocator> decode(const EventValue &value) {
+    std::unordered_multiset<T, Hash, Equal, Allocator> result;
+    std::size_t index = 0;
+    for (const auto &item : value.elements()) {
+      detail::with_entry("unordered_multiset", index++, [&] {
+        result.emplace(item.template as<T>());
+      });
+    }
+    return result;
+  }
+};
+template <class T, class Allocator> struct EventCodec<std::forward_list<T, Allocator>> {
+  static std::forward_list<T, Allocator> decode(const EventValue &value) {
+    std::forward_list<T, Allocator> result;
+    auto last = result.before_begin();
+    for (const auto &item : value.elements())
+      last = result.emplace_after(last, item.template as<T>());
+    return result;
+  }
+};
+template <class T> struct EventCodec<std::valarray<T>> {
+  static std::valarray<T> decode(const EventValue &value) {
+    const auto &items = value.elements();
+    std::valarray<T> result(items.size());
+    for (std::size_t i = 0; i < items.size(); ++i)
+      result[i] = items[i].template as<T>();
+    return result;
+  }
+};
+// An adaptor is captured as the container it holds, bottom to top for a stack and front to back
+// for a queue.
+template <class T, class Container> struct EventCodec<std::stack<T, Container>> {
+  static std::stack<T, Container> decode(const EventValue &value) {
+    return std::stack<T, Container>(value.template as<Container>());
+  }
+};
+template <class T, class Container> struct EventCodec<std::queue<T, Container>> {
+  static std::queue<T, Container> decode(const EventValue &value) {
+    return std::queue<T, Container>(value.template as<Container>());
+  }
+};
+// The storage is a heap of the target's comparator and is restored exactly, not pushed again.
+// The comparator itself is not captured, so only one that is a default-constructible class
+// without state can be rebuilt.
+template <class T, class Container, class Compare>
+struct EventCodec<std::priority_queue<T, Container, Compare>> {
+  static_assert(std::is_empty_v<Compare> && std::is_default_constructible_v<Compare>,
+                "std::priority_queue with a stateful comparator has no automatic codec: its "
+                "comparator state is not captured (issue #174)");
+  static std::priority_queue<T, Container, Compare> decode(const EventValue &value) {
+    auto storage = value.template as<Container>();
+    if (!std::is_heap(storage.begin(), storage.end(), Compare{}))
+      throw std::invalid_argument(
+          "event priority_queue is not a heap under the requested comparator");
+    std::priority_queue<T, Container, Compare> result;
+    detail::adaptor_storage<std::priority_queue<T, Container, Compare>>::of(result) =
+        std::move(storage);
     return result;
   }
 };
