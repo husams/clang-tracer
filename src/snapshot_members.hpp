@@ -169,7 +169,7 @@ inline std::string wire_path(llvm::StringRef path) {
 
 // True when every byte the capture codecs read for `type` lies in the object
 // itself or in storage the checked codecs verify first (strings, contiguous
-// vectors, smart pointer pointees). Node-based containers, std::any,
+// vectors and valarrays, smart pointer pointees). Node-based containers, std::any,
 // std::function, weak_ptr and unknown standard types read memory that cannot
 // be verified, so an object holding them is only followed with evidence that
 // it is a live object (a matching RTTI) or when the user names it.
@@ -209,7 +209,15 @@ inline bool checked_safe(clang::QualType type, std::set<const clang::CXXRecordDe
       return !element.isNull() && !element.getCanonicalType()->isBooleanType() &&
              checked_safe(element, seen);
     }
-    if (name == "array" || name == "optional" || name == "unique_ptr" || name == "shared_ptr") {
+    // An adaptor is encoded as the container it holds: it is as safe as that container, which
+    // is only a vector (deque and list are node based). A valarray's storage is checked like a
+    // vector's.
+    if (name == "stack" || name == "queue" || name == "priority_queue") {
+      const auto held = type_arg(1);
+      return !held.isNull() && checked_safe(held, seen);
+    }
+    if (name == "array" || name == "optional" || name == "unique_ptr" || name == "shared_ptr" ||
+        name == "valarray") {
       const auto element = type_arg(0);
       return !element.isNull() && checked_safe(element, seen);
     }

@@ -4,14 +4,24 @@
 #include <chrono>
 #include <complex>
 #include <cstddef>
+#include <deque>
 #include <exception>
+#include <forward_list>
 #include <functional>
 #include <initializer_list>
+#include <list>
+#include <map>
+#include <queue>
+#include <set>
+#include <stack>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <valarray>
 #include <vector>
 
 namespace generic_payload {
@@ -126,4 +136,51 @@ struct Standard {
   }
 };
 using Std = Standard;
+
+// Containers that capture admits in payloads (issue #175): multi containers, forward_list,
+// valarray and the adaptors, with the records they hold.
+struct Descending {
+  bool operator()(int left, int right) const { return left > right; }
+};
+struct Biased {
+  int bias = 0;
+  bool operator()(int left, int right) const { return left + bias < right + bias; }
+};
+// A record only the containers hold: a generated codec is emitted once for each payload type that
+// reaches the record, so one that Object also holds would be defined twice.
+struct Entry {
+  int id = 0;
+  std::string label;
+};
+struct Containers {
+  std::multimap<int, int> multimap{{1, 2}, {1, 3}, {0, 9}};
+  std::multiset<int> multiset{3, 1, 1};
+  std::unordered_multimap<int, std::string> umultimap{{1, "a"}, {1, "b"}};
+  std::unordered_multiset<int> umultiset{4, 4, 5};
+  std::forward_list<int> forward{1, 2, 3};
+  std::forward_list<int> empty_forward;
+  std::valarray<int> numbers{1, 2};
+  std::valarray<double> reals{0.5, -1.5};
+  std::stack<int> stack{std::deque<int>{1, 2, 3}};
+  std::stack<int, std::vector<int>> stack_vector{std::vector<int>{4, 5}};
+  std::stack<int, std::list<int>> stack_list{std::list<int>{6}};
+  std::queue<int> queue{std::deque<int>{1, 2, 3}};
+  std::queue<int, std::list<int>> queue_list{std::list<int>{7, 8}};
+  std::priority_queue<int> heap{std::less<int>(), std::vector<int>{1, 5, 3}};
+  std::priority_queue<int, std::deque<int>, std::greater<int>> heap_deque{
+      std::greater<int>(), std::deque<int>{4, 2, 9}};
+  std::priority_queue<int, std::vector<int>, Descending> heap_custom{
+      Descending(), std::vector<int>{3, 8, 1}};
+  // The comparator is not captured; the storage is.
+  std::priority_queue<int, std::vector<int>, Biased> heap_biased{Biased{2},
+                                                                std::vector<int>{4, 1, 3}};
+  std::multimap<int, Entry> by_record{{1, {10, "x"}}, {1, {11, "y"}}};
+  std::forward_list<Entry> records{{1, "one"}, {2, "two"}};
+  std::stack<Entry> stacked{std::deque<Entry>{{3, "three"}}};
+  std::vector<std::forward_list<int>> nested{{1}, {}, {2, 3}};
+  // Duplicate keys whose values a limit cuts: a truncation names such an entry by its index.
+  std::multimap<int, std::vector<int>> cut{{1, {1, 2, 3}}, {1, {4, 5, 6}}};
+  std::unordered_multimap<int, std::vector<int>> ucut{{2, {7, 8, 9}}, {2, {1, 2, 3}}};
+};
+using Contained = Containers;
 } // namespace generic_payload
