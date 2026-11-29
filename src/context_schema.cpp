@@ -127,7 +127,9 @@ bool routed_union(const clang::CXXRecordDecl *record) {
 // Whether the record is spelled by the structured name. An unnamed union that sits in no
 // unnamed struct keeps the spelling it always had, and so does everything it is part of.
 bool needs_structured(const clang::CXXRecordDecl *record) {
-  return unnamable_record(record) && !(record->isUnion() && !routed_union(record));
+  // A closure type keeps the text Clang gives it, `(lambda at file:line)`, as it always had.
+  return unnamable_record(record) && !record->isLambda() &&
+         !(record->isUnion() && !routed_union(record));
 }
 
 bool mentions_unnamable(clang::QualType type);
@@ -255,29 +257,59 @@ std::string enumeration_spelling(const clang::EnumDecl *enumeration) {
          (first != enumeration->enumerators().end() ? " " + first->getName().str() : "") + ")";
 }
 
-// A type that mentions a record with no plain name, spelled without any file and line.
-std::string type_spelling(clang::QualType type) {
+// What a type that mentions no record with no plain name has always been called: a record by
+// its spelling, any other type as Clang prints its canonical form. A type that is neither an
+// enumeration nor a record carries no file and line where it has an unnamed type in it that
+// is not a member scope (a function or member pointer type).
+std::string plain_spelling(clang::QualType type) {
   type = type.getCanonicalType();
-  std::string prefix;
-  if (type.isConstQualified())
-    prefix += "const ";
-  if (type.isVolatileQualified())
-    prefix += "volatile ";
-  type = type.getUnqualifiedType();
-  if (type->isPointerType() || type->isReferenceType())
-    return prefix + type_spelling(type->getPointeeType()) +
-           (type->isPointerType() ? " *" : type->isRValueReferenceType() ? " &&" : " &");
-  if (const auto *array = llvm::dyn_cast<clang::ConstantArrayType>(type.getTypePtr()))
-    return prefix + type_spelling(array->getElementType()) + "[" +
-           std::to_string(array->getSize().getLimitedValue()) + "]";
   if (const auto *record = type->getAsCXXRecordDecl())
-    return prefix + display_spelling(record);
-  if (const auto *enumeration = type->getAs<clang::EnumType>())
-    return prefix + enumeration_spelling(enumeration->getDecl());
+    return display_spelling(record);
+  if (type->isEnumeralType())
+    return type.getAsString();
   clang::PrintingPolicy policy{clang::LangOptions()};
   policy.AnonymousTagLocations = false;
-  return prefix + type.getAsString(policy);
+  return type.getAsString(policy);
 }
+
+// A type that mentions a record with no plain name, spelled without any file and line, by the
+// rules of a declarator: `T *const`, `T (*)[2]`, `T &`. Whatever part of it mentions no such
+// record is spelled by `plain_spelling`, as it always was.
+std::string declarator_spelling(clang::QualType type, const std::string &declarator) {
+  type = type.getCanonicalType();
+  const auto join = [&](const std::string &base) {
+    return declarator.empty() ? base : base + " " + declarator;
+  };
+  if (!mentions_unnamable(type))
+    return join(plain_spelling(type));
+  const auto qualifiers = [](clang::QualType t) {
+    return std::string(t.isConstQualified() ? "const" : "") +
+           (t.isConstQualified() && t.isVolatileQualified() ? " " : "") +
+           (t.isVolatileQualified() ? "volatile" : "");
+  };
+  if (type->isPointerType())
+    return declarator_spelling(type->getPointeeType(),
+                               "*" + qualifiers(type) + declarator);
+  if (type->isReferenceType())
+    return declarator_spelling(type->getPointeeType(),
+                               (type->isRValueReferenceType() ? "&&" : "&") + declarator);
+  if (const auto *array = llvm::dyn_cast<clang::ConstantArrayType>(type.getTypePtr()))
+    return declarator_spelling(
+        array->getElementType(),
+        (!declarator.empty() && (declarator[0] == '*' || declarator[0] == '&')
+             ? "(" + declarator + ")"
+             : declarator) +
+            "[" + std::to_string(array->getSize().getLimitedValue()) + "]");
+  const auto prefix = qualifiers(type) + (qualifiers(type).empty() ? "" : " ");
+  type = type.getUnqualifiedType();
+  if (const auto *record = type->getAsCXXRecordDecl())
+    return join(prefix + display_spelling(record));
+  if (const auto *enumeration = type->getAs<clang::EnumType>())
+    return join(prefix + enumeration_spelling(enumeration->getDecl()));
+  return join(prefix + plain_spelling(type));
+}
+
+std::string type_spelling(clang::QualType type) { return declarator_spelling(type, ""); }
 
 // How generated code reaches the type of a record that has no plain qualified name, or is
 // declared inside one that has none. Both the schema and the code generator follow it, so
@@ -298,6 +330,12 @@ struct RecordRoute {
 RecordRoute record_route(const clang::CXXRecordDecl *record) {
   RecordRoute route;
   record = defined(record);
+  // A class template specialization is spelled by the code that names it, argument by
+  // argument, and an argument that is a record or enumeration with no plain name has no
+  // spelling there.
+  if (const auto *special = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
+      special && mentions_unnamable_arguments(special))
+    return route;
   if (!unnamable_record(record)) {
     route.ok = true;
     return route;
@@ -366,10 +404,7 @@ std::string canonical(clang::QualType t) {
   t = t.getCanonicalType();
   if (mentions_unnamable(t))
     return type_spelling(t);
-  if (const auto *r = t->getAsCXXRecordDecl()) {
-    return display_spelling(r);
-  }
-  return t.getAsString();
+  return plain_spelling(t);
 }
 
 // A bit-field of an enumeration that generated code cannot name: it is declared in a record
@@ -598,10 +633,10 @@ std::string union_spelling(const clang::CXXRecordDecl *record) {
   if (record->getIdentifier() || record->getTypedefNameForAnonDecl())
     return display_spelling(record);
   std::string scope;
-  // The name keeps the text it has always had, except in a struct that is captured since an
-  // unnamed struct is reached through the member that declares it.
+  // The name keeps the text it has always had, except in an unnamed struct (or a union in
+  // one), which is captured since the member that declares it reaches it.
   if (const auto *owner = llvm::dyn_cast<clang::CXXRecordDecl>(record->getDeclContext());
-      owner && !owner->isUnion() && unnamable_record(owner))
+      owner && needs_structured(owner))
     scope = display_spelling(owner) + "::";
   else if (const auto *named = llvm::dyn_cast<clang::NamedDecl>(record->getDeclContext()))
     scope = named->getQualifiedNameAsString() + "::";
@@ -891,6 +926,11 @@ StandardValue standard_value_of(clang::QualType type) {
       value.error = "generated code cannot name " + value.name;
       return value;
     }
+  // Clang leaves the unnamed scope of an enumeration out of the spelling.
+  if (mentions_unnamable(type)) {
+    value.error = "generated code cannot name " + value.name;
+    return value;
+  }
   switch (kind) {
   case Kind::duration: {
     const auto rep = arg(special, 0);

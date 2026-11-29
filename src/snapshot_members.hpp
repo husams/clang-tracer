@@ -154,6 +154,33 @@ inline bool resolve(const clang::CXXRecordDecl *root, llvm::StringRef path,
   return false;
 }
 
+// Whether a member path that `resolve` refuses passes through, or ends at, a record that has no
+// plain name: the path is well formed, but generated code cannot spell the records on it.
+inline bool names_unnamed_record(const clang::CXXRecordDecl *root, llvm::StringRef path) {
+  llvm::SmallVector<llvm::StringRef, 6> parts;
+  path.split(parts, '.');
+  const clang::CXXRecordDecl *record = root;
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    const auto *field = record ? find(record, parts[i]) : nullptr;
+    if (!field)
+      return false;
+    if (const auto *owner = llvm::dyn_cast<clang::CXXRecordDecl>(field->getParent());
+        owner && !plain_named(owner))
+      return true;
+    if (i + 1 == parts.size()) {
+      const auto *referent = referent_record(field->getType());
+      return followable(field->getType()) && referent && !plain_named(referent);
+    }
+    if (parts[i + 1] == "*")
+      return false;
+    record = field->getType().getCanonicalType()->getAsCXXRecordDecl();
+    record = record ? record->getDefinition() : nullptr;
+    if (!record || record->isInStdNamespace() || record->isUnion())
+      return false;
+  }
+  return false;
+}
+
 // The name a followed member's snapshot is stored under in the event.
 inline std::string wire_path(llvm::StringRef path) {
   std::string result;

@@ -21,6 +21,7 @@
 #include "context_receiver.hpp"
 #include "context_test_config.hpp"
 #include "tracer/compat.hpp"
+#include "snapshot_members.hpp"
 
 void verify_context_schema_roundtrip();
 
@@ -2106,6 +2107,7 @@ struct ViewList : tracer::shared_state<ViewScope> { std::vector<std::string_view
   // so that code generation never produces a codec that does not compile (#182). A standard
   // record is walked first, so that what is wrong with it is what is reported.
   const std::string capture_source = R"cpp(
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <system_error>
@@ -2138,6 +2140,22 @@ struct Shapes { struct { int x; } a, *p; std::vector<decltype(a)> v; std::pair<d
 struct EnumBits { int a; struct { enum E { p, q } e : 2; } u; };
 struct EnumPrivateBits { int a; class { enum E { p, q }; public: E e : 2; } u; };
 struct UnionOwner { union { struct { int a; } s; int i; }; int tail; };
+struct UnionInUnnamed { struct { union { struct { int a; } s; int i; }; } u; };
+template <class T> struct Box { T v; };
+struct BoxHolder { int head; struct { int x; } a; Box<decltype(a)> b; int tail; };
+struct BoxEnum { int head; struct { enum Kind { k0, k1 } kind; } f; Box<decltype(f)::Kind> b; int tail; };
+struct AtomicEnum { int head; struct { enum E { e0, e1 } v; } u; std::atomic<decltype(u)::E> at; int tail; };
+namespace n1 { enum E { z1, a1 }; }
+namespace n2 { enum E { z2, b2, c2 }; }
+struct EnumNs { struct { int x; } u; std::pair<decltype(u), n1::E> p1; std::pair<decltype(u), n2::E> p2; };
+struct CvPtrs { struct { int x; } u; std::pair<decltype(u), const decltype(u) *> c1;
+                std::pair<decltype(u), decltype(u) *const> c2; };
+struct Ptrs { struct { int x; } a; void (*cb)(decltype(a) *); int decltype(a)::* mp; };
+template <class F> struct Task { F fn; int id; };
+inline auto task_lambda = [] {};
+struct HoldsTask { int head; Task<decltype(task_lambda)> t; };
+struct FollowRecord { struct Node { int v; }; Node *plain; struct { Node *next; } inner;
+                      struct { int x; } a, *pa; };
 typedef struct { int y; } Named;
 struct WithNamed { Named named; };
 struct WithAnonymousEnumBits { enum { p, q } anon_ : 2; };
@@ -2264,7 +2282,7 @@ struct JsonNames { int count; int count_; int plain; int fooBar; int foo_bar; in
   for (const char *name :
        {"WithUnnamed", "WithUnnamedArray", "TwoUnnamed", "SharedUnnamed", "PrivateUnnamed",
         "EnclosedNamed", "NestedUnnamed", "AnonymousGroup", "HiddenAnonymous", "InAnonymous", "Shapes",
-        "TwoEnums", "TwoIn", "EnumBits"}) {
+        "TwoEnums", "TwoIn", "EnumBits", "EnumNs", "CvPtrs", "Ptrs"}) {
     const auto codec = capture_codec(name, CodecAccess::snapshot_members);
     if (!codec)
       throw std::runtime_error(std::string("a record with an unnamed member was not captured: ") +
@@ -2461,6 +2479,119 @@ struct JsonNames { int count; int count_; int plain; int fooBar; int foo_bar; in
         CodecAccess::snapshot_members, receiver);
     if (based || based.error != unnamed_record)
       throw std::runtime_error("a base without a name was not refused: '" + based.error + "'");
+  }
+  {
+    // A template specialization whose argument has no plain name, and a standard value of
+    // one, cannot be spelled by generated code: the member is left out under a plan and the
+    // record is refused without one, with siblings captured either way.
+    expect_unnamed_error("BoxHolder");
+    expect_unnamed_error("BoxEnum");
+    const auto atomic = capture_codec("AtomicEnum", CodecAccess::snapshot_members);
+    if (atomic || atomic.error.rfind("generated code cannot name std::atomic<", 0) != 0)
+      throw std::runtime_error("a standard value of an unnamed enumeration was not refused: '" +
+                               atomic.error + "'");
+    for (const char *name : {"BoxHolder", "BoxEnum", "AtomicEnum"}) {
+      CapturePlan plan;
+      SnapshotFieldSelection selection;
+      selection.plan = &plan;
+      const auto type = clang::QualType(find_record(name)->getTypeForDecl(), 0);
+      StateFamilyKey family;
+      family.source_lineage_id[0] = 0x64;
+      family.cpp_state_type = name;
+      family.cpp_scope_type = "tracer::EventValueSnapshot";
+      const auto planned = build_payload_schema(capture_context, type, family, {},
+                                                CodecAccess::snapshot_members, selection);
+      if (!planned)
+        throw std::runtime_error(std::string("no partial schema for ") + name + ": " + planned.error);
+      const auto &message = *value_message(planned);
+      const bool box = std::string(name) != "AtomicEnum";
+      const std::string left_out = box ? "b" : "at";
+      if (message.unavailable.size() != 1 || message.unavailable[0].name != left_out ||
+          (box ? message.unavailable[0].reason != unnamed_record
+               : message.unavailable[0].reason.rfind("generated code cannot name", 0) != 0) ||
+          find_field(message, "head")->number != 1 || find_field(message, "tail")->number != 4)
+        throw std::runtime_error(std::string("the member that cannot be named was not left out: ") +
+                                 name);
+      const auto codec = render_payload_codec_source(capture_context, type,
+                                                     CodecAccess::snapshot_members, selection);
+      if (!codec)
+        throw std::runtime_error(std::string("no partial codec for ") + name + ": " + codec.error);
+      auto codec_ast = clang::tooling::buildASTFromCodeWithArgs(
+          "#include \"context_codec.hpp\"\n" + capture_source + codec.source, arguments,
+          "capture-unnameable-argument-fixture.cc");
+      if (!codec_ast || codec_ast->getDiagnostics().hasErrorOccurred())
+        throw std::runtime_error(std::string("the partial codec did not compile: ") + name);
+    }
+    // Enumerations of one name in two namespaces: two messages, two sets of enumerators.
+    const auto spaces = capture_schema("EnumNs");
+    const auto *first = find_field(*value_message(spaces), "p1");
+    const auto *second = find_field(*value_message(spaces), "p2");
+    if (first->cpp_type == second->cpp_type ||
+        ident_for_test(first->record()->cpp_type) == ident_for_test(second->record()->cpp_type) ||
+        find_field(*first->record(), "second")->enum_values.size() != 2 ||
+        find_field(*second->record(), "second")->enum_values.size() != 3)
+      throw std::runtime_error("enumerations of two namespaces were not told apart: " +
+                               first->cpp_type + " / " + second->cpp_type);
+    // The pointer's own qualifiers sit after the `*`.
+    const auto cv = capture_schema("CvPtrs");
+    const auto &c1 = find_field(*value_message(cv), "c1")->cpp_type;
+    const auto &c2 = find_field(*value_message(cv), "c2")->cpp_type;
+    if (c1 == c2 || c1.find("const CvPtrs::(unnamed struct u) *") == std::string::npos ||
+        c2.find("CvPtrs::(unnamed struct u) *const") == std::string::npos)
+      throw std::runtime_error("pointer qualifiers are not told apart: " + c1 + " / " + c2);
+    // A function pointer and a member pointer to an unnamed struct carry no location.
+    expect_no_locations(capture_schema("Ptrs"));
+    // The alternatives of a union in an unnamed struct have no location either.
+    const auto union_in = capture_codec("UnionInUnnamed", CodecAccess::snapshot_members);
+    if (!union_in ||
+        union_in.source.find("UnionInUnnamed::(unnamed struct u)::(anonymous union #0)::(unnamed "
+                             "struct) s; int i") == std::string::npos ||
+        union_in.source.find("union at ") != std::string::npos)
+      throw std::runtime_error("the alternatives of a union in an unnamed struct are wrong: " +
+                               union_in.source);
+  }
+  {
+    // A closure type keeps the text it always had.
+    const auto task_type = member_type("HoldsTask", "t");
+    clang::PrintingPolicy policy(capture_context.getLangOpts());
+    policy.SuppressTagKeyword = true;
+    const auto task_name = task_type.getCanonicalType().getAsString(policy);
+    const auto *task = task_type->getAsCXXRecordDecl();
+    const auto lambda_name =
+        (*task->fields().begin())->getType().getCanonicalType().getAsString(policy);
+    CapturePlan plan;
+    SnapshotFieldSelection selection;
+    selection.plan = &plan;
+    StateFamilyKey family;
+    family.source_lineage_id[0] = 0x65;
+    family.cpp_state_type = "HoldsTask";
+    family.cpp_scope_type = "tracer::EventValueSnapshot";
+    const auto planned = build_payload_schema(
+        capture_context, clang::QualType(find_record("HoldsTask")->getTypeForDecl(), 0), family, {},
+        CodecAccess::snapshot_members, selection);
+    if (!planned)
+      throw std::runtime_error("the schema of a record with a closure failed: " + planned.error);
+    const auto *held = find_field(*value_message(planned), "t");
+    if (held->cpp_type != task_name || held->record()->cpp_type != task_name ||
+        held->record()->unavailable.size() != 1 ||
+        held->record()->unavailable[0].cpp_type != lambda_name ||
+        lambda_name.find("(lambda") == std::string::npos)
+      throw std::runtime_error("a closure type is not spelled as it was: " + task_name + " / " +
+                               lambda_name);
+  }
+  {
+    // A path through, or to, a record with no plain name is not followed.
+    const auto *follow = find_record("FollowRecord");
+    std::vector<::tracer::snapshot_members::Step> steps;
+    if (!::tracer::snapshot_members::resolve(follow, "plain", steps) ||
+        ::tracer::snapshot_members::resolve(follow, "inner.next", steps) ||
+        !::tracer::snapshot_members::names_unnamed_record(follow, "inner.next") ||
+        ::tracer::snapshot_members::names_unnamed_record(follow, "plain") ||
+        ::tracer::snapshot_members::names_unnamed_record(follow, "nothing") ||
+        !::tracer::snapshot_members::names_unnamed_record(follow, "pa") ||
+        ::tracer::snapshot_members::classify(member_type("FollowRecord", "pa")) !=
+            ::tracer::snapshot_members::Referent::other)
+      throw std::runtime_error("followed paths through unnamed structs are not told apart");
   }
   // No member names the record, or the value is of the unnamed type itself: nothing in
   // generated code can spell it.
