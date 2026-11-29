@@ -124,30 +124,65 @@ bool routed_union(const clang::CXXRecordDecl *record) {
   return false;
 }
 
+bool in_unnameable_specialization(const clang::CXXRecordDecl *record);
+
 // Whether the record is spelled by the structured name. An unnamed union that sits in no
 // unnamed struct keeps the spelling it always had, and so does everything it is part of.
 bool needs_structured(const clang::CXXRecordDecl *record) {
   // A closure type keeps the text Clang gives it, `(lambda at file:line)`, as it always had.
-  return unnamable_record(record) && !record->isLambda() &&
-         !(record->isUnion() && !routed_union(record));
+  return (unnamable_record(record) && !record->isLambda() &&
+          !(record->isUnion() && !routed_union(record))) ||
+         in_unnameable_specialization(record);
 }
 
 bool mentions_unnamable(clang::QualType type);
 
-// Whether a class template specialization has a type argument that names a record with no
-// plain name, or an enumeration declared in one.
+// Whether a class template specialization has a template argument that names a record with no
+// plain name, or an enumeration declared in one: a type argument, the type of a value
+// argument, or the entity a declaration argument refers to.
 bool mentions_unnamable_arguments(const clang::ClassTemplateSpecializationDecl *special) {
   const auto mentions = [](const auto &self, const clang::TemplateArgument &argument) -> bool {
-    if (argument.getKind() == clang::TemplateArgument::Type)
+    switch (argument.getKind()) {
+    case clang::TemplateArgument::Type:
       return mentions_unnamable(argument.getAsType());
-    if (argument.getKind() == clang::TemplateArgument::Pack)
+    case clang::TemplateArgument::Integral:
+      return mentions_unnamable(argument.getIntegralType());
+    case clang::TemplateArgument::NullPtr:
+      return mentions_unnamable(argument.getNullPtrType());
+    case clang::TemplateArgument::Declaration: {
+      if (mentions_unnamable(argument.getParamTypeForDecl()))
+        return true;
+      const auto *scope = llvm::dyn_cast<clang::CXXRecordDecl>(
+          argument.getAsDecl()->getDeclContext());
+      return scope && needs_structured(scope);
+    }
+#if LLVM_VERSION_MAJOR >= 18
+    case clang::TemplateArgument::StructuralValue:
+      return mentions_unnamable(argument.getStructuralValueType());
+#endif
+    case clang::TemplateArgument::Pack:
       for (const auto &element : argument.pack_elements())
         if (self(self, element))
           return true;
-    return false;
+      return false;
+    default:
+      return false;
+    }
   };
   for (const auto &argument : special->getTemplateArgs().asArray())
     if (mentions(mentions, argument))
+      return true;
+  return false;
+}
+
+// Whether the record is, or is declared inside, a class template specialization whose
+// arguments mention a record or enumeration with no plain name. Such a record has a plain
+// name for Clang, but the code that names it has to name the specialization first.
+bool in_unnameable_specialization(const clang::CXXRecordDecl *record) {
+  for (const clang::DeclContext *context = record;
+       context && llvm::isa<clang::RecordDecl>(context); context = context->getParent())
+    if (const auto *special = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(context);
+        special && mentions_unnamable_arguments(special))
       return true;
   return false;
 }
@@ -167,12 +202,9 @@ bool mentions_unnamable(clang::QualType type) {
   }
   if (type.isNull())
     return false;
-  if (const auto *record = type->getAsCXXRecordDecl()) {
-    if (needs_structured(record))
-      return true;
-    const auto *special = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
-    return special && mentions_unnamable_arguments(special);
-  }
+  // `needs_structured` looks at the arguments of the record and of the records around it, once.
+  if (const auto *record = type->getAsCXXRecordDecl())
+    return needs_structured(record);
   if (const auto *enumeration = type->getAs<clang::EnumType>())
     if (const auto *scope =
             llvm::dyn_cast<clang::CXXRecordDecl>(enumeration->getDecl()->getDeclContext()))
@@ -222,11 +254,11 @@ std::string template_spelling(const clang::ClassTemplateSpecializationDecl *spec
 // differ between a header and a prepared adapter and say nothing to a reader. A template
 // specialization whose arguments name such a record is spelled argument by argument.
 std::string display_spelling(const clang::CXXRecordDecl *record) {
+  if (!needs_structured(record))
+    return record_spelling(record);
   if (const auto *special = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
       special && mentions_unnamable_arguments(special))
     return template_spelling(special);
-  if (!needs_structured(record))
-    return record_spelling(record);
   std::string scope;
   if (const auto *context = record->getDeclContext(); llvm::isa<clang::CXXRecordDecl>(context))
     scope = display_spelling(llvm::cast<clang::CXXRecordDecl>(context)) + "::";
@@ -263,8 +295,9 @@ std::string enumeration_spelling(const clang::EnumDecl *enumeration) {
 // is not a member scope (a function or member pointer type).
 std::string plain_spelling(clang::QualType type) {
   type = type.getCanonicalType();
+  // Called for a type that mentions no record without a plain name: nothing to look for again.
   if (const auto *record = type->getAsCXXRecordDecl())
-    return display_spelling(record);
+    return record_spelling(record);
   if (type->isEnumeralType())
     return type.getAsString();
   clang::PrintingPolicy policy{clang::LangOptions()};
@@ -333,8 +366,7 @@ RecordRoute record_route(const clang::CXXRecordDecl *record) {
   // A class template specialization is spelled by the code that names it, argument by
   // argument, and an argument that is a record or enumeration with no plain name has no
   // spelling there.
-  if (const auto *special = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
-      special && mentions_unnamable_arguments(special))
+  if (in_unnameable_specialization(record))
     return route;
   if (!unnamable_record(record)) {
     route.ok = true;
@@ -389,7 +421,7 @@ RecordRoute record_route(const clang::CXXRecordDecl *record) {
 // enumeration is public there.
 bool enumeration_nameable(const clang::EnumDecl *enumeration) {
   const auto *scope = llvm::dyn_cast<clang::CXXRecordDecl>(enumeration->getDeclContext());
-  if (!scope || !unnamable_record(scope))
+  if (!scope || !(unnamable_record(scope) || in_unnameable_specialization(scope)))
     return true;
   const auto route = record_route(scope);
   const auto access = enumeration->getIdentifier()
@@ -493,7 +525,8 @@ bool unspellable_payload(clang::QualType payload) {
   if (payload.isNull())
     return false;
   const auto type = payload.getNonReferenceType().getCanonicalType();
-  if (const auto *record = type->getAsCXXRecordDecl(); record && unnamable_record(record))
+  if (const auto *record = type->getAsCXXRecordDecl();
+      record && (unnamable_record(record) || in_unnameable_specialization(record)))
     return true;
   const auto text = type.getAsString();
   for (const char *unnamed :
@@ -1116,6 +1149,28 @@ std::string standard_value_codec(const StandardValue &value, const std::string &
          "& v, [[maybe_unused]] EncodeBudget& b) noexcept {\n  " + body + "\n }\n};\n";
 }
 
+// Whether members of the base are captured. Where members of the receiver are selected, a
+// base from which none is selected is not read at all, so nothing needs to name it.
+bool base_selected(const SnapshotFieldSelection *selection, const clang::CXXRecordDecl *root,
+                   const clang::CXXRecordDecl *base) {
+  if (!selection || !selection->record || !root ||
+      root->getCanonicalDecl() != selection->record->getCanonicalDecl())
+    return true;
+  base = defined(base);
+  if (!base)
+    return true;
+  for (const auto *field : base->fields())
+    if (selection->includes(root, *field))
+      return true;
+  for (const auto &inner : base->bases()) {
+    if (state_marker(inner.getType()))
+      continue;
+    if (base_selected(selection, root, inner.getType()->getAsCXXRecordDecl()))
+      return true;
+  }
+  return false;
+}
+
 struct Builder {
   clang::ASTContext &ast;
   SchemaLimits limits;
@@ -1316,6 +1371,10 @@ struct Builder {
                  !(base.getAccessSpecifier() == clang::AS_none && r->isStruct()))
           deferred = "non-public state base is unsupported by automatic codec generation";
       }
+      // The codec names each base it casts to: one that no name reaches is refused here too.
+      if (snapshot && (plan() || all_or_nothing()) && deferred.empty() && br &&
+          br->hasDefinition() && base_selected(selection, root, br) && !record_route(br).ok)
+        deferred = kUnnamedRecord;
       if (br && br->hasDefinition()) {
         br = br->getDefinition();
         if (walk.take(base, br)) {
@@ -2119,7 +2178,8 @@ struct Builder {
       // when the walk finds nothing wrong first.
       // A snapshot reaches an unnamed record through the member that declares it, where
       // generated code can; the record must be one the code generator can name.
-      if (snapshot ? !record_route(r).ok
+      // A standard record is judged by its own reason when it is unsupported anyway.
+      if (snapshot ? !r->isInStdNamespace() && !record_route(r).ok
                    : r->getDeclName().isEmpty() && !r->getTypedefNameForAnonDecl())
         deferred = kUnnamedRecord;
       else if (plan() && r->getDescribedClassTemplate())
@@ -2760,7 +2820,7 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
     return aliases[key] = "::tracer::context_engine::snapshot_access::MemberType" + number;
   };
   record_name = [&](const clang::CXXRecordDecl *record) -> std::string {
-    if (snapshot && unnamable_record(record)) {
+    if (snapshot && (unnamable_record(record) || in_unnameable_specialization(record))) {
       const auto route = record_route(record);
       if (!route.ok || route.in_place) {
         // A base that no member names is not gathered when members are selected.
@@ -2851,6 +2911,9 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
             continue;
           const auto *br = base.getType()->getAsCXXRecordDecl()->getDefinition();
           if (!walk.take(base, br))
+            continue;
+          // No member of it is selected: nothing is read from it and nothing has to name it.
+          if (!base_selected(&selection, record, br))
             continue;
           const auto base_name = record_name(br);
           if (!result.error.empty())
@@ -2977,7 +3040,9 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
           source << "namespace snapshot_access {\nstruct " << tag
                  << " { friend constexpr auto member(" << tag << "); };\n"
                  << "template struct Grant<" << tag << ", &"
-                 << (snapshot && unnamable_record(r) ? record_name(r) : "::" + record_spelling(r))
+                 << (snapshot && (unnamable_record(r) || in_unnameable_specialization(r))
+                         ? record_name(r)
+                         : "::" + record_spelling(r))
                  << "::" << name << ">;\n}\n";
           expression = object + ".*member(snapshot_access::" + tag + "{})";
         }

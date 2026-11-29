@@ -2137,6 +2137,7 @@ struct ViewList : tracer::shared_state<ViewScope> { std::vector<std::string_view
   // record is walked first, so that what is wrong with it is what is reported.
   const std::string capture_source = R"cpp(
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <system_error>
@@ -2183,6 +2184,17 @@ struct Ptrs { struct { int x; } a; void (*cb)(decltype(a) *); int decltype(a)::*
 template <class F> struct Task { F fn; int id; };
 inline auto task_lambda = [] {};
 struct HoldsTask { int head; Task<decltype(task_lambda)> t; };
+template <class T> struct Box2 { enum Kind { z0, k1 }; struct Inner { int i; }; T v; };
+struct NestedInBox { int head; struct { int x; } u; Box2<decltype(u)>::Kind k : 2;
+                     Box2<decltype(u)>::Inner in; int tail; };
+template <auto V> struct Tag { int t; };
+struct TagHolder { int head; struct { enum Kind { low, high } kind; } f; Tag<decltype(f)::high> tag;
+                   int tail; };
+struct BaseSource { struct { int x; } a; };
+struct BaseBox : Box<decltype(BaseSource::a)> { int w; };
+inline auto lambda_base = [] {};
+struct G : decltype(lambda_base) { int active = 1; };
+struct StdHash { int head; struct { int x; } a; std::hash<decltype(a)> h; int tail; };
 struct FollowRecord { struct Node { int v; }; Node *plain; struct { Node *next; } inner;
                       struct { int x; } a, *pa; };
 typedef struct { int y; } Named;
@@ -2308,6 +2320,25 @@ struct JsonNames { int count; int count_; int plain; int fooBar; int foo_bar; in
     };
     message(*schema.record->root);
   };
+  // The generated codecs of the records below are compiled once, together: one source holds
+  // what they share (the access helpers) once, and one parse of the headers serves them all.
+  // A plan that left members out of some of them serves the others, which it never saw.
+  std::vector<clang::QualType> compiled_roots;
+  CapturePlan shared_plan;
+  SnapshotFieldSelection shared_selection;
+  shared_selection.plan = &shared_plan;
+  const auto compile_together = [&] {
+    const auto together = render_context_codec_sources(
+        capture_context, {}, compiled_roots, CodecAccess::snapshot_members, shared_selection);
+    if (!together)
+      throw std::runtime_error("the codecs of records with unnamed members were not generated: " +
+                               together.error);
+    auto codec_ast = clang::tooling::buildASTFromCodeWithArgs(
+        "#include \"context_codec.hpp\"\n" + capture_source + together.source, arguments,
+        "capture-unnamed-codecs-fixture.cc");
+    if (!codec_ast || codec_ast->getDiagnostics().hasErrorOccurred())
+      throw std::runtime_error("the codecs of records with unnamed members did not compile");
+  };
   for (const char *name :
        {"WithUnnamed", "WithUnnamedArray", "TwoUnnamed", "SharedUnnamed", "PrivateUnnamed",
         "EnclosedNamed", "NestedUnnamed", "AnonymousGroup", "HiddenAnonymous", "InAnonymous", "Shapes",
@@ -2326,13 +2357,8 @@ struct JsonNames { int count; int count_; int plain; int fooBar; int foo_bar; in
       throw std::runtime_error(std::string("no schema for a record with an unnamed member: ") +
                                name + ": " + schema.error);
     expect_no_locations(schema);
-    // The generated code compiles: every name it spells is one the language has.
-    auto codec_ast = clang::tooling::buildASTFromCodeWithArgs(
-        "#include \"context_codec.hpp\"\n" + capture_source + codec.source, arguments,
-        "capture-unnamed-codec-fixture.cc");
-    if (!codec_ast || codec_ast->getDiagnostics().hasErrorOccurred())
-      throw std::runtime_error(std::string("the codec of a record with an unnamed member did not "
-                                           "compile: ") + name);
+    // The generated code compiles (below, with the others): every name it spells exists.
+    compiled_roots.push_back(clang::QualType(find_record(name)->getTypeForDecl(), 0));
     // Public members keep refusing the record: a retained state is named by its own members.
     if (capture_codec(name, CodecAccess::public_members))
       throw std::runtime_error(std::string("a retained state took an unnamed member: ") + name);
@@ -2499,15 +2525,127 @@ struct JsonNames { int count; int count_; int plain; int fooBar; int foo_bar; in
                                left_out.error);
     // An anonymous struct with a base: the codec walks no bases there, so neither is accepted.
     expect_unnamed_error("AnonBase");
-    // A base that no member names, where members are selected and bases are not gathered.
-    SnapshotFieldSelection receiver;
-    receiver.record = find_record("Receiver");
-    receiver.names = {"w"};
-    const auto based = render_payload_codec_source(
-        capture_context, clang::QualType(receiver.record->getTypeForDecl(), 0),
-        CodecAccess::snapshot_members, receiver);
-    if (based || based.error != unnamed_record)
-      throw std::runtime_error("a base without a name was not refused: '" + based.error + "'");
+    // A base that no member names, where members are selected and bases are not gathered, and
+    // a base that is a specialization over an unnamed type: the schema refuses what the codec
+    // refuses, with a plan, without one and with members selected.
+    // A selected member that comes from the base is what makes it matter.
+    for (const char *name : {"Receiver", "BaseBox"}) {
+      SnapshotFieldSelection receiver;
+      receiver.record = find_record(name);
+      receiver.names = {"w", std::string(name) == "Receiver" ? "x" : "v"};
+      const auto type = clang::QualType(receiver.record->getTypeForDecl(), 0);
+      const auto based = render_payload_codec_source(capture_context, type,
+                                                     CodecAccess::snapshot_members, receiver);
+      StateFamilyKey family;
+      family.source_lineage_id[0] = 0x66;
+      family.cpp_state_type = name;
+      family.cpp_scope_type = "tracer::EventValueSnapshot";
+      const auto schema = build_payload_schema(capture_context, type, family, {},
+                                               CodecAccess::snapshot_members, receiver);
+      if (based || schema || based.error != unnamed_record || schema.error != unnamed_record)
+        throw std::runtime_error(std::string("a base without a name was not refused: ") + name +
+                                 " '" + based.error + "' / '" + schema.error + "'");
+      CapturePlan plan;
+      SnapshotFieldSelection planned;
+      planned.plan = &plan;
+      const auto partial = build_payload_schema(capture_context, type, family, {},
+                                                CodecAccess::snapshot_members, planned);
+      const auto partial_codec = render_payload_codec_source(
+          capture_context, type, CodecAccess::snapshot_members, planned);
+      if (partial || partial_codec || partial.error != unnamed_record ||
+          partial_codec.error != unnamed_record)
+        throw std::runtime_error(std::string("a base without a name was not refused under a plan: ") +
+                                 name);
+    }
+    expect_unnamed_error("BaseBox");
+    // Where no selected member comes from a base that no name reaches, nothing reads it and the
+    // base is not named: the record is captured, and the codec spells no part of the base.
+    for (const char *name : {"Receiver", "BaseBox", "G"}) {
+      SnapshotFieldSelection receiver;
+      receiver.record = find_record(name);
+      receiver.names = {std::string(name) == "G" ? "active" : "w"};
+      const auto type = clang::QualType(receiver.record->getTypeForDecl(), 0);
+      StateFamilyKey family;
+      family.source_lineage_id[0] = 0x68;
+      family.cpp_state_type = name;
+      family.cpp_scope_type = "tracer::EventValueSnapshot";
+      const auto schema = build_payload_schema(capture_context, type, family, {},
+                                               CodecAccess::snapshot_members, receiver);
+      const auto codec = render_payload_codec_source(capture_context, type,
+                                                     CodecAccess::snapshot_members, receiver);
+      if (!schema || !codec || codec.source.find("(lambda") != std::string::npos ||
+          codec.source.find("(unnamed") != std::string::npos ||
+          codec.source.find("Box<") != std::string::npos)
+        throw std::runtime_error(std::string("an unselected base was named or refused: ") + name +
+                                 " '" + schema.error + "' / '" + codec.error + "'");
+      if (std::string(name) == "G") {
+        auto codec_ast = clang::tooling::buildASTFromCodeWithArgs(
+            "#include \"context_codec.hpp\"\n" + capture_source + codec.source, arguments,
+            "capture-unselected-base-fixture.cc");
+        if (!codec_ast || codec_ast->getDiagnostics().hasErrorOccurred())
+          throw std::runtime_error("the codec of a record with an unselected lambda base did not "
+                                   "compile");
+      }
+    }
+    // A record or enumeration declared inside a specialization over an unnamed type, and a
+    // value argument of one: left out under a plan, refused without one; siblings captured.
+    expect_unnamed_error("NestedInBox");
+    expect_unnamed_error("TagHolder");
+    const struct {
+      const char *name;
+      std::vector<std::pair<std::string, std::string>> left_out;
+      std::vector<std::pair<std::string, std::uint32_t>> kept;
+    } nested_cases[] = {
+        {"NestedInBox",
+         {{"k", std::string("bit-field of an enumeration that generated code cannot name cannot be "
+                            "captured: k")},
+          {"in", unnamed_record}},
+         {{"head", 1}, {"u", 2}, {"tail", 5}}},
+        {"TagHolder", {{"tag", unnamed_record}}, {{"head", 1}, {"f", 2}, {"tail", 4}}},
+    };
+    for (const auto &item : nested_cases) {
+      auto &selection = shared_selection;
+      const auto type = clang::QualType(find_record(item.name)->getTypeForDecl(), 0);
+      StateFamilyKey family;
+      family.source_lineage_id[0] = 0x67;
+      family.cpp_state_type = item.name;
+      family.cpp_scope_type = "tracer::EventValueSnapshot";
+      const auto planned = build_payload_schema(capture_context, type, family, {},
+                                                CodecAccess::snapshot_members, selection);
+      if (!planned)
+        throw std::runtime_error(std::string("no partial schema for ") + item.name + ": " +
+                                 planned.error);
+      const auto &message = *value_message(planned);
+      if (message.unavailable.size() != item.left_out.size() ||
+          message.fields.size() != item.kept.size())
+        throw std::runtime_error(std::string("unexpected members left out of ") + item.name);
+      for (std::size_t i = 0; i < item.left_out.size(); ++i)
+        if (message.unavailable[i].name != item.left_out[i].first ||
+            message.unavailable[i].reason != item.left_out[i].second)
+          throw std::runtime_error(std::string("wrong reason for ") + item.left_out[i].first);
+      for (const auto &[name, number] : item.kept)
+        if (find_field(message, name)->number != number)
+          throw std::runtime_error(std::string("a sibling was renumbered: ") + name);
+      expect_no_locations(planned);
+      const auto codec = render_payload_codec_source(capture_context, type,
+                                                     CodecAccess::snapshot_members, selection);
+      if (!codec)
+        throw std::runtime_error(std::string("no partial codec for ") + item.name + ": " + codec.error);
+      compiled_roots.push_back(type);
+      if (std::string(item.name) == "NestedInBox") {
+        // Their names carry the specialization spelled out, and no location.
+        if (message.unavailable[0].cpp_type != "Box2<NestedInBox::(unnamed struct u)>::Kind" ||
+            message.unavailable[1].cpp_type != "Box2<NestedInBox::(unnamed struct u)>::Inner")
+          throw std::runtime_error("a type declared in a specialization is called " +
+                                   message.unavailable[0].cpp_type + " / " +
+                                   message.unavailable[1].cpp_type);
+      }
+    }
+    // A standard record that is unsupported keeps its own reason.
+    const auto hashed = capture_codec("StdHash", CodecAccess::snapshot_members);
+    if (hashed || hashed.error.rfind("unsupported standard type", 0) != 0)
+      throw std::runtime_error("a standard record lost its reason: '" + hashed.error + "'");
+    compile_together();
   }
   {
     // A template specialization whose argument has no plain name, and a standard value of
@@ -2520,9 +2658,7 @@ struct JsonNames { int count; int count_; int plain; int fooBar; int foo_bar; in
       throw std::runtime_error("a standard value of an unnamed enumeration was not refused: '" +
                                atomic.error + "'");
     for (const char *name : {"BoxHolder", "BoxEnum", "AtomicEnum"}) {
-      CapturePlan plan;
-      SnapshotFieldSelection selection;
-      selection.plan = &plan;
+      auto &selection = shared_selection;
       const auto type = clang::QualType(find_record(name)->getTypeForDecl(), 0);
       StateFamilyKey family;
       family.source_lineage_id[0] = 0x64;
@@ -2545,11 +2681,7 @@ struct JsonNames { int count; int count_; int plain; int fooBar; int foo_bar; in
                                                      CodecAccess::snapshot_members, selection);
       if (!codec)
         throw std::runtime_error(std::string("no partial codec for ") + name + ": " + codec.error);
-      auto codec_ast = clang::tooling::buildASTFromCodeWithArgs(
-          "#include \"context_codec.hpp\"\n" + capture_source + codec.source, arguments,
-          "capture-unnameable-argument-fixture.cc");
-      if (!codec_ast || codec_ast->getDiagnostics().hasErrorOccurred())
-        throw std::runtime_error(std::string("the partial codec did not compile: ") + name);
+      compiled_roots.push_back(type);
     }
     // Enumerations of one name in two namespaces: two messages, two sets of enumerators.
     const auto spaces = capture_schema("EnumNs");
