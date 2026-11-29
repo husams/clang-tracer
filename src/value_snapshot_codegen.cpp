@@ -158,7 +158,18 @@ std::string codec_type_problem(clang::QualType type,
                    ? std::string()
                    : codec_type_problem(argument.getAsType(), seen, selection, nullptr, shallow);
       };
-      for (const auto &argument : args.asArray())
+      // The comparator, hash, equality and allocator of a container are never captured: only
+      // the element, or the key and the mapped type, are walked.
+      std::size_t captured = args.size();
+      if (primary == "vector" || primary == "deque" || primary == "list" ||
+          primary == "forward_list" || primary == "set" || primary == "multiset" ||
+          primary == "unordered_set" || primary == "unordered_multiset" ||
+          primary == "basic_string" || primary == "basic_string_view")
+        captured = 1;
+      else if (primary == "map" || primary == "multimap" || primary == "unordered_map" ||
+               primary == "unordered_multimap" || primary == "priority_queue")
+        captured = 2;
+      for (const auto &argument : args.asArray().take_front(captured))
         if (auto reason = problem(problem, argument); !reason.empty())
           return reason;
       return {};
@@ -457,10 +468,11 @@ ValueSnapshotCode make_code(clang::ASTContext &ast,
     entry.schema = context_engine::build_payload_schema(
         ast, type, std::move(family), limits, access, selection,
         context_engine::SchemaRecursion::allow, context_engine::SchemaBorrowedViews::allow,
-        context_engine::SchemaMapKeys::any);
+        context_engine::SchemaMapKeys::any, context_engine::SchemaPolicies::any);
     const auto codec = context_engine::render_payload_codec_source(
         ast, type, access, selection, context_engine::SchemaRecursion::allow,
-        context_engine::SchemaBorrowedViews::allow, context_engine::SchemaMapKeys::any, limits);
+        context_engine::SchemaBorrowedViews::allow, context_engine::SchemaMapKeys::any,
+        context_engine::SchemaPolicies::any, limits);
     if (!entry.schema)
       entry.error = entry.schema.error;
     else if (!codec)

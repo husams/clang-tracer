@@ -5,18 +5,22 @@
 #include <array>
 #include <cstddef>
 #include <deque>
+#include <forward_list>
 #include <list>
 #include <map>
 #include <memory>
 #include <new>
 #include <optional>
+#include <queue>
 #include <set>
+#include <stack>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <valarray>
 #include <variant>
 #include <vector>
 
@@ -277,6 +281,46 @@ struct EncodeBudget {
     pop(saved);
     return items <= limits.items && visits <= limits.visits;
   }
+  // A container whose size is only known by walking it (std::forward_list) is encoded in one
+  // pass: begin_walk() gives the most elements the walk may take, take() counts each element
+  // before it is encoded, and end_walk() closes the container. A walk that stops before the end
+  // has cut the container at `taken` elements and cannot say how many there were: with a
+  // truncation callback the record carries kUnknownTotalItems, without one `text` is the failure.
+  bool begin_walk(std::size_t &allowed) noexcept {
+    if (max_items > item_cap)
+      return false;
+    allowed = max_items;
+    return ++visits <= limits.visits;
+  }
+  bool take() noexcept {
+    if (items >= limits.items) {
+      failure = "snapshot exceeds element budget";
+      limit_hit = Limit::elements;
+      return false;
+    }
+    ++items;
+    return true;
+  }
+  bool end_walk(std::uint32_t field, std::size_t taken, bool more, const char *text) noexcept {
+    if (more) {
+      const auto saved = path_size;
+      const bool already =
+          path_size && path[path_size - 1].selector == Selector::field_number &&
+          path[path_size - 1].number == field;
+      if (!already && !push({Selector::field_number, field}))
+        return false;
+      const bool recorded =
+          truncation &&
+          truncation(truncation_context, {path.data(), path_size}, kUnknownTotalItems, taken);
+      pop(saved);
+      if (!recorded) {
+        failure = text;
+        limit_hit = Limit::elements;
+        return false;
+      }
+    }
+    return items <= limits.items && visits <= limits.visits;
+  }
 };
 
 template <class T> struct Codec;
@@ -309,6 +353,21 @@ template <class K, class V, class C, class A>
 struct IsContainer<std::map<K, V, C, A>> : std::true_type {};
 template <class K, class V, class H, class E, class A>
 struct IsContainer<std::unordered_map<K, V, H, E, A>> : std::true_type {};
+template <class K, class V, class C, class A>
+struct IsContainer<std::multimap<K, V, C, A>> : std::true_type {};
+template <class K, class V, class H, class E, class A>
+struct IsContainer<std::unordered_multimap<K, V, H, E, A>> : std::true_type {};
+template <class T, class C, class A>
+struct IsContainer<std::multiset<T, C, A>> : std::true_type {};
+template <class T, class H, class E, class A>
+struct IsContainer<std::unordered_multiset<T, H, E, A>> : std::true_type {};
+template <class T, class A>
+struct IsContainer<std::forward_list<T, A>> : std::true_type {};
+template <class T> struct IsContainer<std::valarray<T>> : std::true_type {};
+template <class T, class C> struct IsContainer<std::stack<T, C>> : std::true_type {};
+template <class T, class C> struct IsContainer<std::queue<T, C>> : std::true_type {};
+template <class T, class C, class P>
+struct IsContainer<std::priority_queue<T, C, P>> : std::true_type {};
 template <class T>
 bool encode_value(BoundedProtoWriter &w, std::uint32_t field, const T &v,
                   EncodeBudget &b) noexcept {
@@ -590,10 +649,20 @@ bool write_wide_string(BoundedProtoWriter &w, std::uint32_t f, const C *data, st
                   w.u64(4, count);
   return w.end_message() && ok;
 }
+// The traits and the allocator of a string are never called: only data() and size() are read.
+// The schema admits a string whose allocator stores an ordinary pointer.
 template <class C, class T, class A> struct Codec<std::basic_string<C, T, A>> {
   static bool write(BoundedProtoWriter &w, std::uint32_t f, const std::basic_string<C, T, A> &v,
                     EncodeBudget &b) noexcept {
-    return write_wide_string(w, f, v.data(), v.size(), b);
+    if constexpr (std::is_same_v<C, char>) {
+      if (b.copy) {
+        std::string_view text;
+        return checked_text(b, v.data(), v.size(), text) && w.string(f, text);
+      }
+      return w.string(f, std::string_view(v.data(), v.size()));
+    } else {
+      return write_wide_string(w, f, v.data(), v.size(), b);
+    }
   }
 };
 template <class C, class T> struct Codec<std::basic_string_view<C, T>> {
@@ -927,9 +996,13 @@ bool encode_root(BoundedProtoWriter &w, const T &value, EncodeBudget &budget) no
   }
 }
 
-template <class T> struct Codec<std::unique_ptr<T>> {
+// The deleter is never called and ownership is never copied: the address is read as it is
+// stored, so any deleter whose pointer is an ordinary pointer is captured.
+template <class T, class D> struct Codec<std::unique_ptr<T, D>> {
+  static_assert(std::is_pointer_v<typename std::unique_ptr<T, D>::pointer>,
+                "a unique_ptr whose deleter stores a class pointer type is not captured");
   static bool write(BoundedProtoWriter &w, std::uint32_t field,
-                    const std::unique_ptr<T> &value, EncodeBudget &budget) noexcept {
+                    const std::unique_ptr<T, D> &value, EncodeBudget &budget) noexcept {
     return encode_snapshot_pointer<T>(w, field, value.get(), true, budget);
   }
 };
@@ -954,6 +1027,27 @@ template <class T> struct Codec<std::weak_ptr<T>> {
   }
 };
 
+// One element of a sequence, at index `k`; an element that is a container is wrapped in a message.
+template <class Value, class Item>
+bool encode_sequence_item(BoundedProtoWriter &w, std::uint32_t f, const Item &item,
+                          std::size_t k, EncodeBudget &b) noexcept {
+  const auto saved = b.path_size;
+  if (!b.push({EncodeBudget::Selector::list_index, k}))
+    return false;
+  if (!b.enter()) {
+    b.pop(saved);
+    return false;
+  }
+  bool ok = false;
+  if constexpr (IsContainer<Value>::value) {
+    ok = w.begin_message(f) && Codec<Value>::write(w, 1, item, b) && w.end_message();
+  } else
+    ok = Codec<Value>::write(w, f, item, b);
+  b.leave();
+  b.pop(saved);
+  return ok;
+}
+
 template <class C>
 bool encode_sequence(BoundedProtoWriter &w, std::uint32_t f, const C &v,
                      EncodeBudget &b) noexcept {
@@ -961,25 +1055,9 @@ bool encode_sequence(BoundedProtoWriter &w, std::uint32_t f, const C &v,
   if (!b.container(f, v.size(), n))
     return false;
   auto i = v.begin();
-  for (std::size_t k = 0; k < n; ++k, ++i) {
-    const auto saved = b.path_size;
-    if (!b.push({EncodeBudget::Selector::list_index, k}))
+  for (std::size_t k = 0; k < n; ++k, ++i)
+    if (!encode_sequence_item<typename C::value_type>(w, f, *i, k, b))
       return false;
-    if (!b.enter()) {
-      b.pop(saved);
-      return false;
-    }
-    bool ok = false;
-    if constexpr (IsContainer<typename C::value_type>::value) {
-      ok = w.begin_message(f) &&
-           Codec<typename C::value_type>::write(w, 1, *i, b) && w.end_message();
-    } else
-      ok = Codec<typename C::value_type>::write(w, f, *i, b);
-    b.leave();
-    b.pop(saved);
-    if (!ok)
-      return false;
-  }
   return true;
 }
 template <class T, std::size_t N> struct Codec<T[N]> {
@@ -1017,9 +1095,14 @@ template <class T, class A> struct Codec<std::vector<T, A>> {
   static bool write(BoundedProtoWriter &w, std::uint32_t f,
                     const std::vector<T, A> &v, EncodeBudget &b) noexcept {
     if (b.readable) {
-      // Bit storage cannot be verified; a size no real vector has, or storage
-      // that is misaligned, is garbage, and is rejected before any read.
-      if constexpr (std::is_same_v<T, bool>)
+      // The storage is read through data(); an allocator whose pointer is a class of the
+      // program has no address that can be checked, so the vector is not followed.
+      if constexpr (!std::is_pointer_v<typename std::allocator_traits<A>::pointer>) {
+        b.cut = "a vector whose allocator stores a pointer type of the program is not followed";
+        return false;
+      } else if constexpr (std::is_same_v<T, bool>)
+        // Bit storage cannot be verified; a size no real vector has, or storage
+        // that is misaligned, is garbage, and is rejected before any read.
         return false;
       else if (!v.empty()) {
         if (v.size() > b.max_items) {
@@ -1061,17 +1144,113 @@ struct Codec<std::unordered_set<T, H, E, A>> {
   }
 };
 
+template <class T, class C, class A> struct Codec<std::multiset<T, C, A>> {
+  static bool write(BoundedProtoWriter &w, std::uint32_t f,
+                    const std::multiset<T, C, A> &v, EncodeBudget &b) noexcept {
+    return encode_sequence(w, f, v, b);
+  }
+};
+template <class T, class H, class E, class A>
+struct Codec<std::unordered_multiset<T, H, E, A>> {
+  static bool write(BoundedProtoWriter &w, std::uint32_t f,
+                    const std::unordered_multiset<T, H, E, A> &v,
+                    EncodeBudget &b) noexcept {
+    return encode_sequence(w, f, v, b);
+  }
+};
+// The elements are walked once: a forward list has no size, and counting it first would read
+// the whole list before any limit applied. A list longer than the element limit is cut, and its
+// total is unknown (EncodeBudget::end_walk).
+template <class T, class A> struct Codec<std::forward_list<T, A>> {
+  static bool write(BoundedProtoWriter &w, std::uint32_t f,
+                    const std::forward_list<T, A> &v, EncodeBudget &b) noexcept {
+    std::size_t allowed = 0;
+    if (!b.begin_walk(allowed))
+      return false;
+    std::size_t taken = 0;
+    auto i = v.begin();
+    for (; i != v.end() && taken < allowed; ++i, ++taken)
+      if (!b.take() || !encode_sequence_item<T>(w, f, *i, taken, b))
+        return false;
+    return b.end_walk(f, taken, i != v.end(),
+                      "a std::forward_list holds more elements than the element limit "
+                      "(its total is unknown)");
+  }
+};
+// std::valarray has no iterators over a const object that are safe to rely on: its size and
+// operator[] are read. In checked mode the storage is verified before any element is read.
+template <class T> struct Codec<std::valarray<T>> {
+  static bool write(BoundedProtoWriter &w, std::uint32_t f, const std::valarray<T> &v,
+                    EncodeBudget &b) noexcept {
+    const std::size_t size = v.size();
+    if (b.readable && size) {
+      if (size > b.max_items) {
+        b.cut = "a valarray was left out because it is larger than the limit: raise --vector-elements";
+        return false;
+      }
+      if (reinterpret_cast<std::uintptr_t>(std::addressof(v[0])) % alignof(T) != 0 || !b.spend() ||
+          !b.readable(std::addressof(v[0]), size * sizeof(T), alignof(T)))
+        return false;
+    }
+    std::size_t n = 0;
+    if (!b.container(f, size, n))
+      return false;
+    for (std::size_t k = 0; k < n; ++k)
+      if (!encode_sequence_item<T>(w, f, v[k], k, b))
+        return false;
+    return true;
+  }
+};
+// A container adaptor is captured as the container it holds, as stored: the bottom of a stack
+// first, the front of a queue first, a priority queue in the order of its heap. The storage is
+// the protected member `c` of the standard adaptors (libstdc++ declares `_Sequence c;` under
+// `protected:` in bits/stl_stack.h and bits/stl_queue.h, as the standard requires). A pointer
+// to it is formed in a derived class; no derived object exists, nothing is copied or popped.
+template <class Adaptor> struct AdaptorStorage : Adaptor {
+  using Container = typename Adaptor::container_type;
+  static const Container &of(const Adaptor &adaptor) noexcept {
+    static_assert(std::is_same_v<decltype(&AdaptorStorage::c), Container Adaptor::*>,
+                  "adaptor storage is the standard protected member c");
+    return adaptor.*(&AdaptorStorage::c);
+  }
+};
+template <class T, class C> struct Codec<std::stack<T, C>> {
+  static bool write(BoundedProtoWriter &w, std::uint32_t f, const std::stack<T, C> &v,
+                    EncodeBudget &b) noexcept {
+    return Codec<C>::write(w, f, AdaptorStorage<std::stack<T, C>>::of(v), b);
+  }
+};
+template <class T, class C> struct Codec<std::queue<T, C>> {
+  static bool write(BoundedProtoWriter &w, std::uint32_t f, const std::queue<T, C> &v,
+                    EncodeBudget &b) noexcept {
+    return Codec<C>::write(w, f, AdaptorStorage<std::queue<T, C>>::of(v), b);
+  }
+};
+// The comparator is not captured: the storage is the heap the target's comparator made.
+template <class T, class C, class P> struct Codec<std::priority_queue<T, C, P>> {
+  static bool write(BoundedProtoWriter &w, std::uint32_t f, const std::priority_queue<T, C, P> &v,
+                    EncodeBudget &b) noexcept {
+    return Codec<C>::write(w, f, AdaptorStorage<std::priority_queue<T, C, P>>::of(v), b);
+  }
+};
+
+// A narrow string or view of any allocator: the schema admits it as a map key, and the
+// selector of a truncated value inside it names the key by its characters.
+template <class T> struct IsNarrowText : std::false_type {};
+template <class T, class A> struct IsNarrowText<std::basic_string<char, T, A>> : std::true_type {};
+template <class T> struct IsNarrowText<std::basic_string_view<char, T>> : std::true_type {};
+
 // The keys a capture path names an entry by, so that a receiver finds the entry again: a
-// string, a bool, an integer or an enumeration. Any other key has no such step.
+// narrow string, a bool, an integer or an enumeration. Any other key has no such step.
 template <class K>
 inline constexpr bool has_key_selector_v =
-    std::is_same_v<K, std::string> || std::is_integral_v<K> || std::is_enum_v<K>;
+    IsNarrowText<K>::value || std::is_integral_v<K> || std::is_enum_v<K>;
 
 template <class K> EncodeBudget::PathStep map_selector(const K &k) noexcept {
   using T = std::remove_cv_t<K>;
   static_assert(has_key_selector_v<T>, "this map key has no path selector");
-  if constexpr (std::is_same_v<T, std::string>)
-    return {EncodeBudget::Selector::string_key, 0, 0, false, k};
+  if constexpr (IsNarrowText<T>::value)
+    return {EncodeBudget::Selector::string_key, 0, 0, false, std::string_view(k.data(), k.size())};
   else if constexpr (std::is_same_v<T, bool>)
     return {EncodeBudget::Selector::bool_key, 0, 0, k, {}};
   else if constexpr (std::is_signed_v<T>)
@@ -1100,7 +1279,10 @@ bool encode_map_key(BoundedProtoWriter &w, const K &key, EncodeBudget &b) noexce
   }
 }
 
-template <class Map>
+// A map names the entry of a truncation by its key, where the key has a path selector. A multimap
+// has no unique key: two entries can share one, so it names the entry by its index (`Keyed` false),
+// as does a map whose key has no selector.
+template <class Map, bool Keyed = true>
 bool encode_map(BoundedProtoWriter &w, std::uint32_t f, const Map &v,
                 EncodeBudget &b) noexcept {
   using Key = std::remove_cv_t<typename Map::key_type>;
@@ -1113,7 +1295,7 @@ bool encode_map(BoundedProtoWriter &w, std::uint32_t f, const Map &v,
       return false;
     const auto saved = b.path_size;
     bool ok = false;
-    if constexpr (has_key_selector_v<Key>) {
+    if constexpr (Keyed && has_key_selector_v<Key>) {
       ok = encode_value(w, 1, i->first, b) && b.push(map_selector(i->first)) &&
            encode_value(w, 2, i->second, b);
     } else {
@@ -1143,6 +1325,22 @@ struct Codec<std::unordered_map<K, V, H, E, A>> {
                     const std::unordered_map<K, V, H, E, A> &v,
                     EncodeBudget &b) noexcept {
     return encode_map(w, f, v, b);
+  }
+};
+// Equal keys are kept: every entry is its own message (see the descriptor of a map field).
+template <class K, class V, class C, class A>
+struct Codec<std::multimap<K, V, C, A>> {
+  static bool write(BoundedProtoWriter &w, std::uint32_t f,
+                    const std::multimap<K, V, C, A> &v, EncodeBudget &b) noexcept {
+    return encode_map<std::multimap<K, V, C, A>, false>(w, f, v, b);
+  }
+};
+template <class K, class V, class H, class E, class A>
+struct Codec<std::unordered_multimap<K, V, H, E, A>> {
+  static bool write(BoundedProtoWriter &w, std::uint32_t f,
+                    const std::unordered_multimap<K, V, H, E, A> &v,
+                    EncodeBudget &b) noexcept {
+    return encode_map<std::unordered_multimap<K, V, H, E, A>, false>(w, f, v, b);
   }
 };
 

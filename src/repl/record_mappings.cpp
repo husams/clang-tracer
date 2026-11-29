@@ -1,5 +1,6 @@
 #include <clang/Basic/Version.h>
 #include "record_mappings.hpp"
+#include "../context_schema.hpp"
 #include "../record_factory.hpp"
 #include "../snapshot_members.hpp"
 
@@ -254,6 +255,84 @@ class Generator {
   static constexpr const char* reconstructed_only =
       "nested record is only available as a reconstructed value";
 
+  // The class template std::pmr::polymorphic_allocator: `pmr` is a plain namespace directly in
+  // std, and either may sit in an inline namespace of the library (libc++ has std::__1).
+  static bool standard_polymorphic_allocator(const clang::CXXRecordDecl* record) {
+    if (record->getName() != "polymorphic_allocator") {
+      return false;
+    }
+    const auto named_namespace = [](const clang::DeclContext*& context,
+                                    llvm::StringRef name) {
+      while (context && context->isInlineNamespace()) {
+        context = context->getParent();
+      }
+      const auto* space = llvm::dyn_cast_or_null<clang::NamespaceDecl>(context);
+      if (!space || space->getName() != name) {
+        return false;
+      }
+      context = context->getParent();
+      return true;
+    };
+    const clang::DeclContext* context = record->getDeclContext();
+    if (!named_namespace(context, "pmr") || !named_namespace(context, "std")) {
+      return false;
+    }
+    while (context && context->isInlineNamespace()) {
+      context = context->getParent();
+    }
+    return context && context->isTranslationUnit();
+  }
+
+  // A container policy (allocator, comparator, hash, equality) that the typed conversion can
+  // make from nothing: a class with no state and a public, usable default constructor. The
+  // capture holds nothing of a policy, so the conversion default-constructs it.
+  static bool stateless_policy(clang::QualType policy) {
+    const auto* record = policy->getAsCXXRecordDecl();
+    if (!record || !record->hasDefinition()) {
+      return false;
+    }
+    record = record->getDefinition();
+    // std::pmr::polymorphic_allocator holds a memory resource pointer, so it is not empty, but
+    // its default constructor takes the default resource, as the program's own container does.
+    if (standard_polymorphic_allocator(record)) {
+      return true;
+    }
+    if (!record->isEmpty()) {
+      return false;
+    }
+    if (!record->hasUserDeclaredConstructor()) {
+      return record->hasDefaultConstructor();
+    }
+    for (const auto* ctor : record->ctors()) {
+      if (ctor->isDefaultConstructor() && !ctor->isDeleted() &&
+          ctor->getAccess() == clang::AS_public) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Every template argument of a container from `first` on is a policy. Sets `reason` for the
+  // first one the typed conversion could not make.
+  bool stateless_policies(const clang::ClassTemplateSpecializationDecl* special, unsigned first,
+                          std::string& reason) {
+    const auto& args = special->getTemplateArgs();
+    for (unsigned i = first; i < args.size(); ++i) {
+      if (args[i].getKind() != clang::TemplateArgument::Type ||
+          !stateless_policy(args[i].getAsType())) {
+        reason = "the container's '" +
+                 (args[i].getKind() == clang::TemplateArgument::Type
+                      ? args[i].getAsType().getCanonicalType().getAsString(policy_)
+                      : std::string("?")) +
+                 "' holds state or cannot be default-constructed, so the member has no "
+                 "automatic typed conversion: read its elements, or use EventValue::into with a "
+                 "container you construct";
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool supported(clang::QualType type, std::string& reason, unsigned depth,
                  std::string& waiting_for_field, bool allow_reconstructed = false) {
     if (depth > 32) {
@@ -328,23 +407,69 @@ class Generator {
                            "std::", 0) == 0 &&
                        parameter->getSpecializedTemplate()->getNameAsString() ==
                            (i == 1 ? "char_traits" : "allocator");
+            // Any other allocator is made from nothing, like the policies of a container.
+            if (i == 2 && !standard && args[2].getKind() == clang::TemplateArgument::Type &&
+                stateless_policy(args[2].getAsType())) {
+              standard = true;
+            }
           }
           if (standard) {
             return true;
           }
           reason = "only std::basic_string of char, wchar_t, char16_t or char32_t with the "
-                   "standard traits and allocator has an automatic string codec";
+                   "standard traits and a stateless, default-constructible allocator has an "
+                   "automatic string codec";
           return false;
         }
-        const bool map = simple == "map" || simple == "unordered_map";
-        if (map || simple == "vector" || simple == "array" || simple == "list" ||
-            simple == "deque" || simple == "set" || simple == "unordered_set" ||
-            simple == "optional") {
+        // The containers capture admits, from the table the schema builder uses, and
+        // std::optional: the element, or the key and the value, must have a codec.
+        using tracer::context_engine::ContainerShape;
+        using tracer::context_engine::standard_container;
+        const auto* container = standard_container("std::" + simple);
+        const bool map = container && container->shape == ContainerShape::map;
+        if (container || simple == "optional") {
           for (unsigned i = 0; i < (map ? 2U : 1U); ++i) {
             if (args.size() <= i || args[i].getKind() != clang::TemplateArgument::Type ||
                 !supported(args[i].getAsType(), reason, depth + 1, waiting_for_field)) {
               return false;
             }
+          }
+          if (container && container->shape == ContainerShape::adaptor) {
+            // The storage is decoded as the container the adaptor holds.
+            const auto* held =
+                args.size() > 1 && args[1].getKind() == clang::TemplateArgument::Type
+                    ? llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(
+                          args[1].getAsType()->getAsCXXRecordDecl())
+                    : nullptr;
+            const auto* admitted =
+                held && held->getSpecializedTemplate()->getQualifiedNameAsString().rfind(
+                            "std::", 0) == 0
+                    ? standard_container("std::" + held->getSpecializedTemplate()->getNameAsString())
+                    : nullptr;
+            if (!admitted || admitted->shape != ContainerShape::sequence ||
+                !(container->containers & tracer::context_engine::container_bit(admitted->kind))) {
+              reason = "std::" + simple + " holds a container with no automatic codec";
+              return false;
+            }
+            if (simple == "priority_queue") {
+              const auto* compare =
+                  args.size() > 2 && args[2].getKind() == clang::TemplateArgument::Type
+                      ? args[2].getAsType()->getAsCXXRecordDecl()
+                      : nullptr;
+              compare = compare ? compare->getDefinition() : nullptr;
+              if (!compare || compare->isLambda() || !compare->isEmpty() ||
+                  !compare->hasDefaultConstructor()) {
+                reason = "std::priority_queue with a stateful comparator has no automatic "
+                         "codec: its comparator state is not captured (issue #174)";
+                return false;
+              }
+            }
+          } else if (simple != "array" && simple != "optional" &&
+                     !stateless_policies(special, map ? 2U : 1U, reason)) {
+            // The policies after the value types (allocator, comparator, hash, equality)
+            // are default-constructed by the typed conversion; an array and an optional
+            // have none.
+            return false;
           }
           return true;
         }
@@ -397,6 +522,7 @@ class Generator {
                                    : clang::QualType();
           bool standard = !element.isNull() && !element->isArrayType() && !element->isVoidType() &&
                           !element.isVolatileQualified();
+          bool custom_deleter = false;
           if (standard && unique) {
             const auto* deleter =
                 args.size() == 2 && args[1].getKind() == clang::TemplateArgument::Type
@@ -409,12 +535,16 @@ class Generator {
                        deleter->getTemplateArgs().size() == 1 &&
                        deleter->getTemplateArgs()[0].getAsType().getCanonicalType() ==
                            element.getCanonicalType();
+            custom_deleter = !standard;
           } else if (standard) {
             standard = args.size() == 1;
           }
           if (!standard) {
-            reason = "only std::unique_ptr with the default deleter and std::shared_ptr to an "
-                     "object have an automatic codec";
+            reason = custom_deleter
+                         ? "a std::unique_ptr with a custom deleter has no automatic typed "
+                           "conversion: its deleter would run on a local copy of the object"
+                         : "only std::unique_ptr with the default deleter and std::shared_ptr to "
+                           "an object have an automatic codec";
             return false;
           }
           if (unique) {

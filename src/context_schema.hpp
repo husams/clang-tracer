@@ -59,7 +59,18 @@ enum class SchemaKind : std::uint8_t {
   unordered_map,
   // Raw bytes: a union's object representation, a long double's value bytes, the code
   // units of a wide string.
-  bytes
+  bytes,
+  // The containers of standard_containers() below that came after the first ones.
+  multimap,
+  unordered_multimap,
+  multiset,
+  unordered_multiset,
+  forward_list,
+  valarray,
+  // An adaptor is captured as the container it holds (SchemaField::underlying).
+  stack,
+  queue,
+  priority_queue
 };
 enum class CapturePathSelector : std::uint8_t {
   field_number,
@@ -78,8 +89,13 @@ struct CapturePathStep {
   std::string_view string_value{};
 };
 
+// The total of a truncation record whose container was cut before its size was known: a
+// std::forward_list is walked, not measured. Anything that prints a total says "unknown".
+inline constexpr std::uint64_t kUnknownTotalItems = ~std::uint64_t{0};
+
 struct CaptureLimitView {
   ::tracer::compat::span<const CapturePathStep> path;
+  // `total_items` is kUnknownTotalItems when the container was cut before its size was known.
   std::uint64_t total_items = 0, captured_items = 0;
 };
 
@@ -98,6 +114,8 @@ struct SchemaField {
   std::weak_ptr<const struct SchemaMessage> recursive;
   std::shared_ptr<const SchemaField> key, value;
   std::size_t fixed_count = 0;
+  // A container adaptor: the kind of the container it holds (SchemaKind::deque, vector or list).
+  SchemaKind underlying = SchemaKind::vector;
   // The record this field holds, whichever way it is referenced.
   std::shared_ptr<const struct SchemaMessage> record() const {
     return message ? message : recursive.lock();
@@ -107,6 +125,169 @@ struct SchemaField {
   // It is stored as an integer of the underlying width and signedness.
   bool enum_wide = false, enum_unsigned = false;
 };
+
+// The standard containers capture admits, described once. The schema builder, the codec
+// generator, the descriptor emitter and the role validators of the receiver, the reader and
+// the query all go through it, so they cannot disagree about one.
+enum class ContainerShape : std::uint8_t {
+  sequence, // repeated element (std::array, std::vector, std::list, ...)
+  set,      // repeated element, a comparator or hash and equality
+  map,      // repeated entry message {key = 1, value = 2}; keys may repeat in a multimap
+  adaptor   // the adaptor's underlying container, a repeated element
+};
+
+constexpr unsigned container_bit(SchemaKind kind) noexcept {
+  return 1u << static_cast<unsigned>(kind);
+}
+
+struct StandardContainer {
+  static constexpr int none = -1;
+  std::string_view name;
+  // The role of the field. std::array has none of its own ("array:<N>"); an adaptor's role is
+  // followed by ":" and the role of its underlying container ("stack:vector").
+  std::string_view role;
+  SchemaKind kind;
+  ContainerShape shape;
+  // Template arguments of the only form that is captured, and where the allocator, the
+  // comparator, the hash and the equality predicate sit among them.
+  unsigned arguments;
+  int allocator, comparator, hash, equal;
+  // An adaptor: the containers it may hold, as container_bit() of their kinds.
+  unsigned containers;
+  // Captured in value snapshots and generic context payloads, not in State<T>.
+  bool payload_only;
+};
+
+inline constexpr StandardContainer kStandardContainers[] = {
+    {"std::array", "", SchemaKind::array, ContainerShape::sequence, 2, -1, -1, -1, -1, 0, false},
+    {"std::vector", "vector", SchemaKind::vector, ContainerShape::sequence, 2, 1, -1, -1, -1, 0,
+     false},
+    {"std::deque", "deque", SchemaKind::deque, ContainerShape::sequence, 2, 1, -1, -1, -1, 0,
+     false},
+    {"std::list", "list", SchemaKind::list, ContainerShape::sequence, 2, 1, -1, -1, -1, 0, false},
+    {"std::forward_list", "forward_list", SchemaKind::forward_list, ContainerShape::sequence, 2,
+     1, -1, -1, -1, 0, true},
+    {"std::valarray", "valarray", SchemaKind::valarray, ContainerShape::sequence, 1, -1, -1, -1,
+     -1, 0, true},
+    {"std::set", "set", SchemaKind::set, ContainerShape::set, 3, 2, 1, -1, -1, 0, false},
+    {"std::multiset", "multiset", SchemaKind::multiset, ContainerShape::set, 3, 2, 1, -1, -1, 0,
+     true},
+    {"std::unordered_set", "unordered_set", SchemaKind::unordered_set, ContainerShape::set, 4, 3,
+     -1, 1, 2, 0, false},
+    {"std::unordered_multiset", "unordered_multiset", SchemaKind::unordered_multiset,
+     ContainerShape::set, 4, 3, -1, 1, 2, 0, true},
+    {"std::map", "map", SchemaKind::map, ContainerShape::map, 4, 3, 2, -1, -1, 0, false},
+    {"std::multimap", "multimap", SchemaKind::multimap, ContainerShape::map, 4, 3, 2, -1, -1, 0,
+     true},
+    {"std::unordered_map", "unordered_map", SchemaKind::unordered_map, ContainerShape::map, 5, 4,
+     -1, 2, 3, 0, false},
+    {"std::unordered_multimap", "unordered_multimap", SchemaKind::unordered_multimap,
+     ContainerShape::map, 5, 4, -1, 2, 3, 0, true},
+    // The underlying container is template argument 1 of every adaptor; its allocator is the
+    // standard one. A priority queue's comparator is argument 2.
+    {"std::stack", "stack", SchemaKind::stack, ContainerShape::adaptor, 2, -1, -1, -1, -1,
+     container_bit(SchemaKind::deque) | container_bit(SchemaKind::vector) |
+         container_bit(SchemaKind::list),
+     true},
+    {"std::queue", "queue", SchemaKind::queue, ContainerShape::adaptor, 2, -1, -1, -1, -1,
+     container_bit(SchemaKind::deque) | container_bit(SchemaKind::list), true},
+    {"std::priority_queue", "priority_queue", SchemaKind::priority_queue,
+     ContainerShape::adaptor, 3, -1, 2, -1, -1,
+     container_bit(SchemaKind::vector) | container_bit(SchemaKind::deque), true},
+};
+
+// By the qualified template name, "std::multimap".
+inline const StandardContainer *standard_container(std::string_view name) noexcept {
+  for (const auto &container : kStandardContainers)
+    if (container.name == name)
+      return &container;
+  return nullptr;
+}
+inline const StandardContainer *standard_container(SchemaKind kind) noexcept {
+  for (const auto &container : kStandardContainers)
+    if (container.kind == kind)
+      return &container;
+  return nullptr;
+}
+// By the role without the underlying container of an adaptor, "multimap" or "stack".
+inline const StandardContainer *standard_container_role(std::string_view role) noexcept {
+  for (const auto &container : kStandardContainers)
+    if (!container.role.empty() && container.role == role)
+      return &container;
+  return nullptr;
+}
+
+// The role of a field that is a container or an optional, "vector", "array:4", "stack:deque",
+// "optional"; empty for any other field. The descriptor emitter and the role table of the
+// schema both take it from here.
+inline std::string container_role(const SchemaField &field) {
+  if (field.kind == SchemaKind::optional)
+    return "optional";
+  if (field.kind == SchemaKind::array)
+    return "array:" + std::to_string(field.fixed_count);
+  const auto *container = standard_container(field.kind);
+  if (!container || container->role.empty())
+    return {};
+  std::string role(container->role);
+  if (container->shape == ContainerShape::adaptor) {
+    const auto *held = standard_container(field.underlying);
+    role += ':';
+    role += held ? held->role : std::string_view{};
+  }
+  return role;
+}
+
+// A role as the receiver, the reader and the query see it.
+enum class RoleClass : std::uint8_t {
+  unknown,
+  optional,
+  array,    // "array:<N>"; the caller checks N
+  sequence, // everything that is a repeated element, adaptors included
+  map       // a repeated {key, value} entry
+};
+struct ContainerRole {
+  RoleClass kind = RoleClass::unknown;
+  const StandardContainer *container = nullptr; // set for sequence and map
+  // The role of an adaptor's underlying container, empty for the others.
+  std::string_view underlying;
+};
+// Parses a role strictly: an adaptor needs one of the containers it may hold ("stack:map",
+// "stack:" and "vector:deque" are unknown).
+inline ContainerRole parse_container_role(std::string_view role) noexcept {
+  if (role == "optional")
+    return {RoleClass::optional, nullptr, {}};
+  if (role.substr(0, 6) == "array:")
+    return {RoleClass::array, standard_container(SchemaKind::array), {}};
+  const auto colon = role.find(':');
+  const auto *container = standard_container_role(role.substr(0, colon));
+  if (!container)
+    return {};
+  if (container->shape != ContainerShape::adaptor)
+    return colon == std::string_view::npos
+               ? ContainerRole{container->shape == ContainerShape::map ? RoleClass::map
+                                                                       : RoleClass::sequence,
+                               container, {}}
+               : ContainerRole{};
+  if (colon == std::string_view::npos)
+    return {};
+  const auto underlying = role.substr(colon + 1);
+  const auto *held = standard_container_role(underlying);
+  if (!held || held->shape != ContainerShape::sequence ||
+      !(container->containers & container_bit(held->kind)))
+    return {};
+  return {RoleClass::sequence, container, underlying};
+}
+inline bool is_map_role(std::string_view role) noexcept {
+  return parse_container_role(role).kind == RoleClass::map;
+}
+// A repeated element: the sequences, the sets, std::array and the adaptors.
+inline bool is_sequence_role(std::string_view role) noexcept {
+  const auto parsed = parse_container_role(role);
+  return parsed.kind == RoleClass::sequence || parsed.kind == RoleClass::array;
+}
+inline bool is_container_role(std::string_view role) noexcept {
+  return parse_container_role(role).kind != RoleClass::unknown;
+}
 
 // A member that capture leaves out of a record. It keeps its field number.
 struct SchemaUnavailable {
@@ -195,6 +376,12 @@ enum class SchemaRecursion { reject, allow };
 // admit it. A value snapshot is encoded while the call is live, so the view's storage is
 // still there; a retained payload outlives it and rejects the view.
 enum class SchemaBorrowedViews { reject, allow };
+// Which container allocators, comparators, hashes, equalities and unique_ptr deleters a payload
+// admits. A captured value is only read where it lives: it is iterated and its bytes are
+// copied, and no policy is ever called, so `any` admits them all. A retained state or a
+// generic payload is copied and decoded back into typed objects inside the target, where the
+// policies of the program would run, so `standard` admits the library defaults only.
+enum class SchemaPolicies { standard, any };
 // Whether a map may be keyed by any type that can itself be captured. A retained context
 // payload is read by the receiver, which identifies an entry by a scalar key (queries,
 // truncation paths), so it keeps the scalar rule; a value snapshot is read back as key/value
@@ -231,7 +418,8 @@ SchemaResult build_payload_schema(clang::ASTContext &, clang::QualType payload,
                                   const SnapshotFieldSelection & = {},
                                   SchemaRecursion = SchemaRecursion::reject,
                                   SchemaBorrowedViews = SchemaBorrowedViews::reject,
-                                  SchemaMapKeys = SchemaMapKeys::scalar);
+                                  SchemaMapKeys = SchemaMapKeys::scalar,
+                                  SchemaPolicies = SchemaPolicies::standard);
 // Emits owner-side Codec<T> specializations from declarations. The caller
 // appends this source to the checked owner compilation unit; no user mappings.
 CodecSourceResult render_state_codec_source(const clang::CXXRecordDecl &);
@@ -270,6 +458,7 @@ CodecSourceResult render_payload_codec_source(clang::ASTContext &,
                                               SchemaRecursion = SchemaRecursion::reject,
                                               SchemaBorrowedViews = SchemaBorrowedViews::reject,
                                               SchemaMapKeys = SchemaMapKeys::scalar,
+                                              SchemaPolicies = SchemaPolicies::standard,
                                               // The limits the payload is validated against; a
                                               // value snapshot passes the ones its schema was
                                               // built with.

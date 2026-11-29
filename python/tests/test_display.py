@@ -210,6 +210,7 @@ def test_trace_events_show_named_and_fallback_values_result_stack_and_context():
         payload=b"\x00state",
     )
     state.truncations.add(total_items=10, captured_items=3)
+    state.truncations.add(total_items=2**64 - 1, captured_items=5)
 
     output = plain(event)
     assert "sequence=9 probe_sequence=21" in output
@@ -226,7 +227,8 @@ def test_trace_events_show_named_and_fallback_values_result_stack_and_context():
     assert "factor=int32 2" in output
     assert "named value named_total=int64 11" in output
     assert "object field bias=int32 7" in output
-    assert "bytes=6 truncations=1" in output
+    assert "bytes=6 truncations=2" in output
+    assert "captured=5/unknown " in output
     assert "captured=3/10 path_steps=0" in output
     assert "\\x1b" in output and "\x1b" not in output
 
