@@ -649,10 +649,20 @@ bool write_wide_string(BoundedProtoWriter &w, std::uint32_t f, const C *data, st
                   w.u64(4, count);
   return w.end_message() && ok;
 }
+// The traits and the allocator of a string are never called: only data() and size() are read.
+// The schema admits a string whose allocator stores an ordinary pointer.
 template <class C, class T, class A> struct Codec<std::basic_string<C, T, A>> {
   static bool write(BoundedProtoWriter &w, std::uint32_t f, const std::basic_string<C, T, A> &v,
                     EncodeBudget &b) noexcept {
-    return write_wide_string(w, f, v.data(), v.size(), b);
+    if constexpr (std::is_same_v<C, char>) {
+      if (b.copy) {
+        std::string_view text;
+        return checked_text(b, v.data(), v.size(), text) && w.string(f, text);
+      }
+      return w.string(f, std::string_view(v.data(), v.size()));
+    } else {
+      return write_wide_string(w, f, v.data(), v.size(), b);
+    }
   }
 };
 template <class C, class T> struct Codec<std::basic_string_view<C, T>> {
@@ -986,9 +996,13 @@ bool encode_root(BoundedProtoWriter &w, const T &value, EncodeBudget &budget) no
   }
 }
 
-template <class T> struct Codec<std::unique_ptr<T>> {
+// The deleter is never called and ownership is never copied: the address is read as it is
+// stored, so any deleter whose pointer is an ordinary pointer is captured.
+template <class T, class D> struct Codec<std::unique_ptr<T, D>> {
+  static_assert(std::is_pointer_v<typename std::unique_ptr<T, D>::pointer>,
+                "a unique_ptr whose deleter stores a class pointer type is not captured");
   static bool write(BoundedProtoWriter &w, std::uint32_t field,
-                    const std::unique_ptr<T> &value, EncodeBudget &budget) noexcept {
+                    const std::unique_ptr<T, D> &value, EncodeBudget &budget) noexcept {
     return encode_snapshot_pointer<T>(w, field, value.get(), true, budget);
   }
 };
@@ -1081,9 +1095,14 @@ template <class T, class A> struct Codec<std::vector<T, A>> {
   static bool write(BoundedProtoWriter &w, std::uint32_t f,
                     const std::vector<T, A> &v, EncodeBudget &b) noexcept {
     if (b.readable) {
-      // Bit storage cannot be verified; a size no real vector has, or storage
-      // that is misaligned, is garbage, and is rejected before any read.
-      if constexpr (std::is_same_v<T, bool>)
+      // The storage is read through data(); an allocator whose pointer is a class of the
+      // program has no address that can be checked, so the vector is not followed.
+      if constexpr (!std::is_pointer_v<typename std::allocator_traits<A>::pointer>) {
+        b.cut = "a vector whose allocator stores a pointer type of the program is not followed";
+        return false;
+      } else if constexpr (std::is_same_v<T, bool>)
+        // Bit storage cannot be verified; a size no real vector has, or storage
+        // that is misaligned, is garbage, and is rejected before any read.
         return false;
       else if (!v.empty()) {
         if (v.size() > b.max_items) {
@@ -1214,17 +1233,24 @@ template <class T, class C, class P> struct Codec<std::priority_queue<T, C, P>> 
     return Codec<C>::write(w, f, AdaptorStorage<std::priority_queue<T, C, P>>::of(v), b);
   }
 };
+
+// A narrow string or view of any allocator: the schema admits it as a map key, and the
+// selector of a truncated value inside it names the key by its characters.
+template <class T> struct IsNarrowText : std::false_type {};
+template <class T, class A> struct IsNarrowText<std::basic_string<char, T, A>> : std::true_type {};
+template <class T> struct IsNarrowText<std::basic_string_view<char, T>> : std::true_type {};
+
 // The keys a capture path names an entry by, so that a receiver finds the entry again: a
-// string, a bool, an integer or an enumeration. Any other key has no such step.
+// narrow string, a bool, an integer or an enumeration. Any other key has no such step.
 template <class K>
 inline constexpr bool has_key_selector_v =
-    std::is_same_v<K, std::string> || std::is_integral_v<K> || std::is_enum_v<K>;
+    IsNarrowText<K>::value || std::is_integral_v<K> || std::is_enum_v<K>;
 
 template <class K> EncodeBudget::PathStep map_selector(const K &k) noexcept {
   using T = std::remove_cv_t<K>;
   static_assert(has_key_selector_v<T>, "this map key has no path selector");
-  if constexpr (std::is_same_v<T, std::string>)
-    return {EncodeBudget::Selector::string_key, 0, 0, false, k};
+  if constexpr (IsNarrowText<T>::value)
+    return {EncodeBudget::Selector::string_key, 0, 0, false, std::string_view(k.data(), k.size())};
   else if constexpr (std::is_same_v<T, bool>)
     return {EncodeBudget::Selector::bool_key, 0, 0, k, {}};
   else if constexpr (std::is_signed_v<T>)

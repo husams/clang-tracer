@@ -22,9 +22,11 @@ routes:
              overwrites everything after the call, so a value read later is the event's own copy.
   plain      a record with wide members that `%cpp import` maps: argument_as<ws::Plain>(0).
   long       a wide string above the root string limit: LIMIT_EXCEEDED, with the bytes named.
-  allocator  (direct route only: custom allocators cannot be prepared, issue #174) a record
-             with a custom-allocator string beside an int is PARTIAL and says why, naming the
-             member; a record with only that member is UNSUPPORTED with the same reason.
+  allocator  a record with a custom-allocator string beside an int is COMPLETE, the string
+             with its exact text (issue #174).
+  odd        a record with a custom-traits string beside an int is PARTIAL
+             and says why, naming the member; a record with only that member is UNSUPPORTED with
+             the same reason.
   follow     (prepared route only) a pointer member to a record with wide strings, followed with
              a small --string-bytes: the copy holds whole code units, `size` is the source's, and
              the note names the option.
@@ -115,10 +117,27 @@ template <class T> struct Arena {
   bool operator!=(const Arena &) const { return false; }
 };
 using ArenaString = std::basic_string<char, std::char_traits<char>, Arena<char>>;
-struct Partial { int keep = 7; ArenaString text{"arena"}; };
-struct StringAlloc { ArenaString s{"abc"}; };
+// An allocator that holds state: the capture reads the string, the typed conversion has no
+// allocator to make.
+template <class T> struct Pool {
+  using value_type = T;
+  int id = 0;
+  Pool() = default;
+  template <class U> Pool(const Pool<U> &other) : id(other.id) {}
+  T *allocate(std::size_t n) { return std::allocator<T>().allocate(n); }
+  void deallocate(T *p, std::size_t n) { std::allocator<T>().deallocate(p, n); }
+  bool operator==(const Pool &) const { return true; }
+  bool operator!=(const Pool &) const { return false; }
+};
+template <class T> struct Traits : std::char_traits<T> {};
+using OddString = std::basic_string<char, Traits<char>>;
+using ArenaWide = std::basic_string<char16_t, std::char_traits<char16_t>, Arena<char16_t>>;
+struct StringAlloc { int keep = 7; ArenaString text{"arena"}; ArenaWide wide{u"w\U0001F600"}; };
+struct Partial { int keep = 7; OddString text{"odd"}; };
+struct OnlyOdd { OddString s{"odd"}; };
 // Records the REPL cannot map to a local value, and why.
 struct HoldsView { std::u16string_view view; };
+struct HoldsPool { std::basic_string<char, std::char_traits<char>, Pool<char>> s; };
 struct HoldsArena { ArenaString s; };
 
 struct Node {
@@ -130,7 +149,8 @@ struct Holder { int id = 1; const Node *node = nullptr; };
 int f_all(const All &value);
 int f_plain(const Plain &value);
 int f_long(const Long &value);
-int f_allocator(const Partial &partial, const StringAlloc &only);
+int f_allocator(const StringAlloc &value);
+int f_odd(const Partial &partial, const OnlyOdd &only);
 int f_follow(const Holder &value);
 }
 """
@@ -163,7 +183,8 @@ void overwrite(All &value) {
 __attribute__((noinline)) int f_all(const All &value) { return touch(&value); }
 __attribute__((noinline)) int f_plain(const Plain &value) { return touch(&value); }
 __attribute__((noinline)) int f_long(const Long &value) { return touch(&value); }
-__attribute__((noinline)) int f_allocator(const Partial &partial, const StringAlloc &only) {
+__attribute__((noinline)) int f_allocator(const StringAlloc &value) { return touch(&value); }
+__attribute__((noinline)) int f_odd(const Partial &partial, const OnlyOdd &only) {
   return touch(&partial) + touch(&only) - 1;
 }
 __attribute__((noinline)) int f_follow(const Holder &value) { return touch(&value); }
@@ -194,9 +215,11 @@ int main() {
     if (ws::f_plain(plain) != 1) return 1;
     ws::Long long_text;
     if (ws::f_long(long_text) != 1) return 1;
+    ws::StringAlloc arena;
+    if (ws::f_allocator(arena) != 1) return 1;
     ws::Partial partial;
-    ws::StringAlloc only;
-    if (ws::f_allocator(partial, only) != 1) return 1;
+    ws::OnlyOdd only;
+    if (ws::f_odd(partial, only) != 1) return 1;
     ws::Node node;
     ws::Holder holder;
     holder.node = &node;
@@ -332,18 +355,35 @@ def long_checks():
 
 ALLOCATOR_CHECKS = " ".join([
     'const auto t = e.describe();',
+    'need(has(t, "status: COMPLETE"), "status: " + t);',
+    'const auto value = e.argument_snapshot(0);',
+    'need(!value.is_partial() && value.field("keep").as<int>() == 7, "the int is captured");',
+    # The allocator is never called, and the type name keeps it.
+    'need(value.field("text").as<std::string>() == "arena" && value.field("text").text() == "arena", "the text");',
+    'need(value.field("text").is_string(), "a plain string");',
+    # A wide string with an allocator of its own reads like a plain wide string.
+    'const auto w = value.field("wide");',
+    'need(w.is_string() && w.text() == "w\\xf0\\x9f\\x98\\x80", "wide text: " + w.cpp_type());',
+    'need(w.as<std::u16string>() == std::u16string(u"w\\U0001F600"), "wide units: " + w.cpp_type());',
+    'need((w.as<std::basic_string<char16_t, std::char_traits<char16_t>, ws::Arena<char16_t>>>() == '
+    'std::basic_string<char16_t, std::char_traits<char16_t>, ws::Arena<char16_t>>(u"w\\U0001F600")), "typed wide");',
+])
+
+# A custom-traits string is still left out, with its reason.
+ODD_CHECKS = " ".join([
+    'const auto t = e.describe();',
     'const auto partial = e.argument_snapshot(0);',
     'need(partial.is_partial() && partial.field("keep").as<int>() == 7, "the int is captured");',
     'const auto found = partial.unavailable().find("text");',
     'need(found != partial.unavailable().end(), "text is listed as left out");',
-    'need(has(found->second, "unsupported string allocator") && has(found->second, "Arena<char>") && '
-    'has(found->second, "(only std::allocator is captured): text"), "reason: " + found->second);',
+    'need(has(found->second, "unsupported string traits") && has(found->second, "Traits<char>") && '
+    'has(found->second, "(only std::char_traits is captured): text"), "reason: " + found->second);',
     'need(!has(found->second, "character type"), "the character type is not blamed: " + found->second);',
     'bool refused = false; try { (void)partial.field("text"); } catch (const std::out_of_range& error) { '
-    'refused = has(error.what(), "was not captured") && has(error.what(), "unsupported string allocator"); } need(refused, "reading text");',
+    'refused = has(error.what(), "was not captured") && has(error.what(), "unsupported string traits"); } need(refused, "reading text");',
     # The record whose only member is the string captures nothing.
     'bool unsupported = false; try { (void)e.argument_snapshot(1); } catch (const std::runtime_error& error) { '
-    'unsupported = has(error.what(), "unsupported string allocator") && has(error.what(), "(only std::allocator is captured): s") && '
+    'unsupported = has(error.what(), "unsupported string traits") && has(error.what(), "(only std::char_traits is captured): s") && '
     '!has(error.what(), "character type"); if (!unsupported) throw std::runtime_error(std::string("argument 1: ") + error.what()); } '
     'need(unsupported, "an unsupported record says why");',
     'need(has(t, "status: PARTIAL") && has(t, "status: UNSUPPORTED"), "statuses: " + t);',
@@ -422,10 +462,9 @@ def main():
                 "plain": ("(const ws::Plain &)", plain_checks(), ""),
                 "long": ("(const ws::Long &)", long_checks(), ""),
             }
-            if route == "direct":
-                cases["allocator"] = ("(const ws::Partial &, const ws::StringAlloc &)",
-                                      ALLOCATOR_CHECKS, "")
-            else:
+            cases["allocator"] = ("(const ws::StringAlloc &)", ALLOCATOR_CHECKS, "")
+            cases["odd"] = ("(const ws::Partial &, const ws::OnlyOdd &)", ODD_CHECKS, "")
+            if route == "prepared":
                 cases["follow"] = ("(const ws::Holder &)", follow_checks(),
                                    "--string-bytes 5")
             script = f'%cpp import "{header}" --type ws::Plain\n' + PRELUDE
@@ -471,7 +510,7 @@ def main():
                         notes = [line for line in transcript.splitlines()
                                  if line.startswith("capture note: ")]
                         assert any("ws::Partial::text" in line and
-                                   "unsupported string allocator" in line for line in notes), \
+                                   "unsupported string traits" in line for line in notes), \
                             (notes, transcript[-6000:])
                     assert target.poll() is None, f"the program stopped on the {route} route"
                 finally:
@@ -479,16 +518,22 @@ def main():
                         target.terminate()
                         target.wait(timeout=20)
 
-        # A view has no owning local value, and a string with a custom allocator no codec:
-        # the import says why.
+        # A view has no owning local value, and neither has a string whose allocator holds state
+        # (the typed conversion would make one from nothing): the import says why. A string with
+        # an allocator that holds nothing maps.
         for name, reason in (("HoldsView", "std::basic_string_view member has no owning local value"),
-                             ("HoldsArena", "only std::basic_string of char, wchar_t, char16_t or "
-                                            "char32_t with the standard traits and allocator")):
+                             ("HoldsPool", "only std::basic_string of char, wchar_t, char16_t or "
+                                           "char32_t with the standard traits and a stateless, "
+                                           "default-constructible allocator")):
             refused = subprocess.run(
                 [args.repl, "--fail-fast"], cwd=root, env=env, capture_output=True, text=True,
                 input=f'%cpp import "{header}" --type ws::{name}\n%quit\n', timeout=300)
             assert refused.returncode and reason in refused.stdout + refused.stderr, \
                 (name, refused.stdout + refused.stderr)
+        mapped = subprocess.run(
+            [args.repl, "--fail-fast"], cwd=root, env=env, capture_output=True, text=True,
+            input=f'%cpp import "{header}" --type ws::HoldsArena\n%quit\n', timeout=300)
+        assert mapped.returncode == 0, mapped.stdout + mapped.stderr
         # as<>() of a view type is refused when the code is compiled: it would dangle.
         view = subprocess.run(
             [args.repl, "--fail-fast"], cwd=root, env=env, capture_output=True, text=True,

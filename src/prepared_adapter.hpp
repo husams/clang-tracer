@@ -5,14 +5,17 @@
 #include "record_factory.hpp"
 
 #include <clang/AST/DeclCXX.h>
+#include <clang/AST/DeclTemplate.h>
 #include <clang/AST/Expr.h>
 #include <clang/AST/PrettyPrinter.h>
+#include <clang/AST/RecordLayout.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Sema/Sema.h>
 #include <llvm/ADT/StringExtras.h>
 
 #include <algorithm>
 #include <iterator>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -32,6 +35,14 @@ struct AdapterDeclarations {
 
 class AdapterEmitter : private clang::PrintingCallbacks {
 public:
+  // The records that a standard type uses as a policy, and whether a container or string uses
+  // them (an allocator, comparator or hash) rather than only a `std::unique_ptr` as its deleter.
+  // The revision counts every change, so that a pass can tell that another one is needed.
+  struct PolicyRecords {
+    std::unordered_map<const clang::CXXRecordDecl *, bool> container_role;
+    std::size_t revision = 0;
+  };
+
   static AdapterDeclarations emit(clang::ASTContext &ast, clang::Sema &sema,
                                   const clang::HeaderSearch &toolchain_search,
                                   const clang::FunctionDecl &function,
@@ -39,15 +50,20 @@ public:
                                   bool pointer_layouts,
                                   const std::vector<const clang::CXXRecordDecl *> &snapshot_types = {}) {
     std::vector<NestedRequest> late_requests;
+    // Policy records are found while a pass runs, and the pass may already have emitted one as
+    // an ordinary record. They are kept across passes so the next pass knows them from the start.
+    PolicyRecords policy_records;
     for (;;) {
       const auto reserved = late_requests.size();
-      AdapterEmitter pass(ast, sema, toolchain_search, late_requests);
+      const auto known_policies = policy_records.revision;
+      AdapterEmitter pass(ast, sema, toolchain_search, late_requests, policy_records);
       pass.emit_declarations(function, headers, pointer_layouts, snapshot_types);
       if (!pass.first_late_dependency_)
-        return {pass.forwards_ + pass.declarations_, std::move(pass.standard_headers_)};
-      // Each retry must discover another dependency. Reuse the original
+        return {pass.forwards_ + pass.declarations_ + pass.guards_,
+                std::move(pass.standard_headers_)};
+      // Each retry must discover another dependency or policy record. Reuse the original
       // traversal so new prerequisites are emitted before their owners.
-      if (late_requests.size() == reserved)
+      if (late_requests.size() == reserved && policy_records.revision == known_policies)
         unsupported(*pass.first_late_dependency_,
                     "nested dependency was discovered after its owner was emitted");
     }
@@ -61,9 +77,11 @@ private:
 
   AdapterEmitter(clang::ASTContext &ast, clang::Sema &sema,
                  const clang::HeaderSearch &toolchain_search,
-                 std::vector<NestedRequest> &late_requests)
+                 std::vector<NestedRequest> &late_requests,
+                 PolicyRecords &policy_records)
       : ast_(ast), sema_(sema), policy_(ast.getLangOpts()),
-        header_discovery_(ast, toolchain_search), late_requests_(late_requests) {
+        header_discovery_(ast, toolchain_search), late_requests_(late_requests),
+        policy_records_(policy_records) {
     policy_.SuppressTagKeyword = true;
     policy_.FullyQualifiedName = true;
     policy_.Callbacks = this;
@@ -137,6 +155,7 @@ private:
       declarations_ += "namespace tracer_prepared { using SnapshotType" +
           std::to_string(i) + " = " + spelling(record_type(ast_, snapshot_type)) + "; }\n";
     }
+    guards_ = layout_guards();
   }
 
   [[noreturn]] static void unsupported(const clang::NamedDecl &decl, const char *reason) {
@@ -289,17 +308,27 @@ private:
     }
   }
 
-  const char *exception_suffix(const clang::FunctionDecl &decl) {
+  std::optional<const char *> try_exception_suffix(const clang::FunctionDecl &decl) {
     auto *prototype = decl.getType()->castAs<clang::FunctionProtoType>();
     if (clang::isUnresolvedExceptionSpec(prototype->getExceptionSpecType()))
       prototype = sema_.ResolveExceptionSpec(decl.getLocation(), prototype);
     if (!prototype || clang::isUnresolvedExceptionSpec(prototype->getExceptionSpecType()) ||
         prototype->getExceptionSpecType() == clang::EST_DependentNoexcept)
-      unsupported(decl, "exception specification could not be resolved");
+      return std::nullopt;
     return prototype->isNothrow() ? " noexcept" : "";
   }
 
-  std::string callable(const clang::FunctionDecl &decl, bool selected = true) {
+  const char *exception_suffix(const clang::FunctionDecl &decl) {
+    const auto suffix = try_exception_suffix(decl);
+    if (!suffix)
+      unsupported(decl, "exception specification could not be resolved");
+    return *suffix;
+  }
+
+  // `parameters` limits the declaration to the first parameters: one overload per arity of a
+  // function whose trailing parameters have default arguments, which are not written out.
+  std::string callable(const clang::FunctionDecl &decl, bool selected = true,
+                       unsigned parameters = ~0U) {
     std::string source;
     if (decl.isExternC())
       source += "extern \"C\" ";
@@ -328,7 +357,7 @@ private:
     else
       name = decl.getNameAsString();
     name += "(";
-    for (unsigned i = 0; i < decl.getNumParams(); ++i) {
+    for (unsigned i = 0; i < std::min(decl.getNumParams(), parameters); ++i) {
       if (i)
         name += ", ";
       name += spelling(decl.getParamDecl(i)->getType());
@@ -535,17 +564,150 @@ private:
       unsupported(dependency, "nested type owner has no complete definition");
   }
 
+  // A specialization the program wrote, explicitly or by a partial specialization, has no
+  // toolchain header even when it specializes a toolchain template: `std::hash<shop::Key>`.
+  bool written_by_program(const clang::CXXRecordDecl &record) const {
+    const auto *special = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(&record);
+    if (!special)
+      return false;
+    const clang::CXXRecordDecl *written = nullptr;
+    if (special->getSpecializationKind() == clang::TSK_ExplicitSpecialization)
+      written = special;
+    else if (const auto *partial = llvm::dyn_cast_if_present<
+                 clang::ClassTemplatePartialSpecializationDecl *>(
+                 special->getSpecializedTemplateOrPartial()))
+      written = partial;
+    return written && !header_discovery_.headerFor(*written, excluded_headers_);
+  }
+
+  std::optional<std::string> toolchain_header(const clang::CXXRecordDecl &record) const {
+    if (written_by_program(record))
+      return std::nullopt;
+    return header_discovery_.headerFor(record, excluded_headers_);
+  }
+
+  // Standard templates whose trailing type arguments are policies: the comparator, hash,
+  // allocator or deleter. Their operations are code of the program, and some of them decide the
+  // layout of the standard type.
+  static int first_policy_index(const clang::ClassTemplateSpecializationDecl &special) {
+    const auto *templ = special.getSpecializedTemplate();
+    if (!templ || !templ->isInStdNamespace() || !templ->getIdentifier())
+      return -1;
+    static const std::unordered_map<std::string, int> positions{
+        {"vector", 1}, {"deque", 1}, {"list", 1}, {"forward_list", 1}, {"set", 1},
+        {"multiset", 1}, {"unordered_set", 1}, {"unordered_multiset", 1},
+        {"basic_string", 1}, {"unique_ptr", 1}, {"map", 2}, {"multimap", 2},
+        {"unordered_map", 2}, {"unordered_multimap", 2}, {"priority_queue", 2}};
+    const auto found = positions.find(templ->getName().str());
+    return found == positions.end() ? -1 : found->second;
+  }
+
+  // A policy record declares what the standard type asks of it, beyond its layout. One that
+  // was emitted before it was known to be a policy is emitted again by another pass.
+  void mark_policy(const clang::CXXRecordDecl &record, bool deleter = false) {
+    const auto *identity = record.getCanonicalDecl();
+    auto &roles = policy_records_.container_role;
+    const auto found = roles.find(identity);
+    if (found != roles.end() && (found->second || deleter))
+      return;
+    roles[identity] = !deleter;
+    ++policy_records_.revision;
+    if (emitted_.count(identity) && !first_late_dependency_)
+      first_late_dependency_ = identity;
+  }
+
+  bool is_policy(const clang::CXXRecordDecl *identity) const {
+    return policy_records_.container_role.count(identity) != 0;
+  }
+
+  // A policy that only a `std::unique_ptr` uses as its deleter.
+  bool is_deleter_only(const clang::CXXRecordDecl *identity) const {
+    const auto found = policy_records_.container_role.find(identity);
+    return found != policy_records_.container_role.end() && !found->second;
+  }
+
+  void mark_policy_arguments(const clang::ClassTemplateSpecializationDecl &container) {
+    const auto first = first_policy_index(container);
+    if (first < 0)
+      return;
+    const auto arguments = container.getTemplateArgs().asArray();
+    const bool deleter = container.getSpecializedTemplate()->getName() == "unique_ptr";
+    bool marked = false;
+    for (std::size_t index = static_cast<std::size_t>(first); index < arguments.size(); ++index) {
+      if (arguments[index].getKind() != clang::TemplateArgument::Type)
+        continue;
+      // A deleter can be a reference, a comparator a function pointer: nothing to mark.
+      const auto *policy = arguments[index].getAsType().getNonReferenceType()
+                               .getCanonicalType()->getAsCXXRecordDecl();
+      if (!policy || toolchain_header(*policy))
+        continue;
+      mark_policy(*policy, deleter);
+      marked = true;
+    }
+    const auto *identity = container.getCanonicalDecl();
+    if (!marked)
+      return;
+    if (!complete_container(container))
+      return;
+    if (std::find(guarded_.begin(), guarded_.end(), identity) == guarded_.end())
+      guarded_.push_back(identity);
+  }
+
+  // The layout guards compare the package with what the target's headers make of the container,
+  // and the allocator rebinds that the policy needs exist once the container is instantiated.
+  // A container that the program only names, as the type of a parameter, is instantiated here.
+  // That can create specializations of a policy template that this pass has already emitted the
+  // siblings of, so another pass follows, which finds the container complete from the start.
+  // A container with an argument that is an incomplete type is left alone: it is a pointee that
+  // needs no layout.
+  bool complete_container(const clang::ClassTemplateSpecializationDecl &container) {
+    const char *reason = "it could not be completed, so its layout cannot be checked against "
+                         "the target headers: inject with --include instead";
+    if (!container.getDefinition()) {
+      for (const auto &argument : container.getTemplateArgs().asArray())
+        if (argument.getKind() == clang::TemplateArgument::Type &&
+            argument.getAsType().getNonReferenceType()->isIncompleteType())
+          return false;
+      auto &diagnostics = sema_.getDiagnostics();
+      const bool suppressed = diagnostics.getSuppressAllDiagnostics();
+      diagnostics.setSuppressAllDiagnostics(true);
+      sema_.isCompleteType(container.getLocation(), record_type(ast_, &container));
+      diagnostics.setSuppressAllDiagnostics(suppressed);
+      ++policy_records_.revision;
+      if (!first_late_dependency_)
+        first_late_dependency_ = &container;
+    }
+    const auto *definition = container.getDefinition();
+    if (!definition || definition->isInvalidDecl())
+      unsupported(container, reason);
+    return true;
+  }
+
   bool include_toolchain_record(const clang::CXXRecordDecl &record) {
-    const auto header = header_discovery_.headerFor(record, excluded_headers_);
+    const auto *special = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(&record);
+    const auto header = toolchain_header(record);
     if (!header) {
+      // The program's own specialization of a toolchain template is declared in the package,
+      // after the header of its template.
+      if (special && written_by_program(record)) {
+        if (const auto primary = header_discovery_.headerFor(
+                *special->getSpecializedTemplate()->getTemplatedDecl(), excluded_headers_)) {
+          standard_headers_.emplace(*primary);
+          mark_policy(record);
+          return false;
+        }
+      }
       if (record.isInStdNamespace())
         unsupported(record, "cannot resolve a public toolchain header");
       return false;
     }
     standard_headers_.emplace(*header);
-    if (const auto *special = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(&record))
+    if (special) {
+      // Before the arguments: a policy that is already emitted must be found as one.
+      mark_policy_arguments(*special);
       for (const auto &argument : special->getTemplateArgs().asArray())
         visit_template_arg(argument);
+    }
     return true;
   }
 
@@ -773,6 +935,8 @@ private:
     const auto source = record_definition(record);
     emitting_.erase(identity);
     place_declaration(record, source + (unnamed ? "} " + linkage_name(record) + ";\n" : "};\n"));
+    if (is_policy(identity))
+      emit_policy_siblings(record);
   }
 
   // The definition of a record up to its closing brace. The caller marks the record as
@@ -780,6 +944,7 @@ private:
   std::string record_definition(const clang::CXXRecordDecl &record) {
     const auto *identity = record.getCanonicalDecl();
     const bool unnamed = !record.getIdentifier();
+    const bool policy = is_policy(identity);
     const auto alignment = ast_.getASTRecordLayout(&record).getAlignment().getQuantity();
     std::string source = specialization_prefix(record) +
                          (unnamed && record.getTypedefNameForAnonDecl() ? "typedef " : "") +
@@ -795,6 +960,11 @@ private:
       source += " final";
     bool first = true;
     for (const auto &base : record.bases()) {
+      // What the standard type asks of a policy it may find in a base class.
+      if (policy)
+        if (const auto *parent = base.getType()->getAsCXXRecordDecl();
+            parent && !toolchain_header(*parent))
+          mark_policy(*parent, is_deleter_only(identity));
       visit(base.getType());
       source += first ? " : " : ", ";
       source += access(base.getAccessSpecifier()) + (base.isVirtual() ? " virtual " : " ") +
@@ -803,6 +973,8 @@ private:
     }
     source += " {\n";
     std::vector<std::pair<clang::AccessSpecifier, std::string>> members;
+    if (policy)
+      policy_aliases(record, members);
     const auto &sm = ast_.getSourceManager();
     const bool extra_header =
         extra_headers_.count(sm.getFilename(sm.getExpansionLoc(record.getLocation())).str()) != 0;
@@ -898,13 +1070,30 @@ private:
           method->getCanonicalDecl() == selected_method_->getCanonicalDecl();
       members.emplace_back(method->getAccess(), member + ";\n");
     }
-    if (const auto recipe = record_factory::infer(record)) {
+    const auto recipe = record_factory::infer(record);
+    if (recipe) {
       members.emplace_back(recipe->constructor->getAccess(), emit_factory_constructor(*recipe));
     } else if (record.hasUserDeclaredConstructor() && !emitted_default_constructor &&
                (!record.hasDefaultConstructor() || record.isDynamicClass() || record.getNumBases())) {
       // Dropping application constructor bodies must not give a layout-only
       // adapter an implicit constructor for local snapshot reconstruction.
       members.emplace_back(clang::AS_private, record.getNameAsString() + "() = delete;\n");
+      emitted_default_constructor = true;
+    }
+    // Under the Itanium ABI a class that is not POD lets a derived class reuse its tail padding,
+    // and a standard type derives from its allocator. A constructor of the program that is
+    // neither a copy nor a move constructor is not declared here, so a policy could turn POD and
+    // the standard type would grow. The constructor below is never defined or called; it only
+    // keeps the layout. The default constructor stays what it was. An unnamed class has no
+    // constructor to declare, and the layout guards cover it.
+    if (policy && !record.isPOD() && !recipe && record.getIdentifier()) {
+      if (!emitted_default_constructor)
+        members.emplace_back(clang::AS_public, record.getNameAsString() + "() = default;\n");
+      members.emplace_back(clang::AS_private, record.getNameAsString() + "(void *, void *);\n");
+    }
+    if (policy) {
+      policy_operations(record, members, emitted_selected);
+      policy_rebind(record, members);
     }
     if (!emitted_selected && selected_method_ &&
         selected_method_->getParent()->getCanonicalDecl() == record.getCanonicalDecl() &&
@@ -927,6 +1116,375 @@ private:
       add(clang::AS_public, nested);
     for (const auto &[wanted, member] : members)
       add(wanted, member);
+    return source;
+  }
+
+  using MemberList = std::vector<std::pair<clang::AccessSpecifier, std::string>>;
+
+  // The member types of a policy: `value_type`, `size_type`, `pointer`... Standard types read
+  // them through `std::allocator_traits` and `std::unique_ptr`.
+  void policy_aliases(const clang::CXXRecordDecl &record, MemberList &members) {
+    for (const auto *decl : record.decls()) {
+      const auto *alias = llvm::dyn_cast<clang::TypedefNameDecl>(decl);
+      if (!alias || alias->isImplicit() || !alias->getIdentifier() ||
+          alias->getUnderlyingType()->isDependentType() || names_tag_for_linkage(*alias))
+        continue;
+      const auto type = alias->getUnderlyingType().getCanonicalType();
+      const auto name = alias->getNameAsString();
+      const bool pointer_name = name == "pointer" || name == "const_pointer" ||
+                                name == "void_pointer" || name == "const_void_pointer";
+      // The deleter of a `std::unique_ptr` can name a handle type as its pointer: the smart
+      // pointer then stores that type, which must be complete, and the layout guard checks it.
+      const bool handle = pointer_name && !type->isPointerType() &&
+                          is_deleter_only(record.getCanonicalDecl());
+      if (pointer_name && !type->isPointerType() && !handle)
+        unsupported(record, ("its '" + name + "' type '" + spelling(type) +
+                             "' is not an ordinary pointer and its operations are code of the "
+                             "program, which a prepared package cannot declare: inject with "
+                             "--include instead").c_str());
+      // Shared with emit_alias: a member type is declared once, in the record.
+      if (!emitted_.insert(alias->getCanonicalDecl()).second)
+        continue;
+      visit(type, /*complete=*/handle);
+      members.emplace_back(alias->getAccess(), "using " + name + " = " + spelling(type) + ";\n");
+    }
+  }
+
+  // A member of a policy that cannot be declared faithfully is left out: the layout guards
+  // decide whether the standard type still has the layout of the target.
+  struct Undeclarable {};
+
+  // One declaration of a function, and what identifies it among the members of a class: its
+  // name, parameter types and qualifiers.
+  struct Overload {
+    std::string key;
+    std::string text;
+  };
+
+  // The type of a call operator template's parameter or result: a template parameter with
+  // references, pointers and qualifiers around it, or a type without dependent parts. The types
+  // without dependent parts are collected, to be visited once the whole declaration is known.
+  std::string call_template_type(clang::QualType type, std::vector<clang::QualType> &visits) {
+    if (!type->isDependentType() && !type->isUndeducedType()) {
+      visits.push_back(type);
+      return spelling(type);
+    }
+    std::string qualifiers = std::string(type.isConstQualified() ? "const " : "") +
+                             (type.isVolatileQualified() ? "volatile " : "");
+    type = type.getUnqualifiedType();
+    if (const auto *expansion = type->getAs<clang::PackExpansionType>())
+      return call_template_type(expansion->getPattern(), visits) + "...";
+    if (const auto *reference = type->getAs<clang::LValueReferenceType>())
+      return call_template_type(reference->getPointeeType(), visits) + " &";
+    if (const auto *reference = type->getAs<clang::RValueReferenceType>())
+      return call_template_type(reference->getPointeeType(), visits) + " &&";
+    if (const auto *pointer = type->getAs<clang::PointerType>())
+      return call_template_type(pointer->getPointeeType(), visits) + " *";
+    // Not getAs: it looks through the type to the canonical one, which has no name.
+    if (const auto *parameter = llvm::dyn_cast<clang::TemplateTypeParmType>(type.getTypePtr()))
+      if (const auto *decl = parameter->getDecl(); decl && decl->getIdentifier())
+        return qualifiers + decl->getNameAsString();
+    throw Undeclarable{};
+  }
+
+  // `template<class A, class B> bool operator()(const A &, const B &) const noexcept;`, once for
+  // every number of arguments a call can have. Nothing when it cannot be declared.
+  std::vector<Overload> call_operator_template(const clang::FunctionTemplateDecl &templ) {
+    const auto &method = *llvm::cast<clang::CXXMethodDecl>(templ.getTemplatedDecl());
+    const auto *parameters = templ.getTemplateParameters();
+    std::vector<clang::QualType> visits;
+    std::string head = "template<";
+    std::string result;
+    std::vector<std::string> types;
+    try {
+      if (parameters->getRequiresClause() || method.getTrailingRequiresClause())
+        throw Undeclarable{};
+      for (const auto *parameter : *parameters) {
+        if (parameter != *parameters->begin())
+          head += ", ";
+        const auto name = parameter->getNameAsString();
+        if (const auto *type = llvm::dyn_cast<clang::TemplateTypeParmDecl>(parameter)) {
+          if (type->hasDefaultArgument())
+            throw Undeclarable{};
+          head += std::string(type->isParameterPack() ? "class... " : "class ") + name;
+        } else if (const auto *value =
+                       llvm::dyn_cast<clang::NonTypeTemplateParmDecl>(parameter)) {
+          if (value->hasDefaultArgument() || value->getType()->isDependentType())
+            throw Undeclarable{};
+          visits.push_back(value->getType());
+          head += spelling(value->getType(), (value->isParameterPack() ? "..." : "") + name);
+        } else {
+          throw Undeclarable{};
+        }
+      }
+      head += "> ";
+      if (method.isStatic())
+        head += "static ";
+      result = call_template_type(method.getReturnType(), visits);
+      for (unsigned index = 0; index < method.getNumParams(); ++index)
+        types.push_back(call_template_type(method.getParamDecl(index)->getType(), visits));
+    } catch (const Undeclarable &) {
+      return {};
+    }
+    const auto qualifiers = member_qualifiers(method);
+    std::string suffix = qualifiers;
+    switch (method.getType()->castAs<clang::FunctionProtoType>()->getExceptionSpecType()) {
+    case clang::EST_None:
+    case clang::EST_NoexceptFalse:
+      break;
+    case clang::EST_BasicNoexcept:
+    case clang::EST_NoexceptTrue:
+    case clang::EST_DynamicNone:
+      suffix += " noexcept";
+      break;
+    default:
+      // A condition that depends on the parameters is code of the program.
+      return {};
+    }
+    for (const auto type : visits)
+      visit(type, /*complete=*/false);
+    std::vector<Overload> overloads;
+    for (unsigned count = required_parameters(method); count <= types.size(); ++count) {
+      std::string parameters;
+      for (unsigned index = 0; index < count; ++index)
+        parameters += (index ? ", " : "") + types[index];
+      overloads.push_back({head + "operator()(" + parameters + ")" + qualifiers,
+                           head + result + " operator()(" + parameters + ")" + suffix + ";\n"});
+    }
+    return overloads;
+  }
+
+  static std::string member_qualifiers(const clang::CXXMethodDecl &method) {
+    std::string result;
+    if (method.isConst())
+      result += " const";
+    if (method.isVolatile())
+      result += " volatile";
+    if (method.getRefQualifier() == clang::RQ_LValue)
+      result += " &";
+    if (method.getRefQualifier() == clang::RQ_RValue)
+      result += " &&";
+    return result;
+  }
+
+  // The parameters a call must have: those before the first one with a default argument.
+  static unsigned required_parameters(const clang::FunctionDecl &decl) {
+    unsigned count = 0;
+    while (count < decl.getNumParams() && !decl.getParamDecl(count)->hasDefaultArg())
+      ++count;
+    return count;
+  }
+
+  // The members of a policy that the standard types look at when they are declared. Every call
+  // operator: a hash that cannot throw is not cached in the nodes of an unordered container, so
+  // the declaration decides the layout of the standard type. Every `allocate` and `deallocate`:
+  // `std::__is_allocator` calls `allocate` to tell an allocator from another constructor
+  // argument, and the member declarations of `std::basic_string` depend on it. One that cannot be
+  // declared is left out, and the layout guards decide whether that matters. Default arguments
+  // are not written out, so a function is declared once for every number of arguments it takes.
+  void policy_operations(const clang::CXXRecordDecl &record, MemberList &members,
+                         bool &emitted_selected) {
+    const auto allocation = [](const clang::NamedDecl &decl) {
+      return decl.getIdentifier() &&
+             (decl.getName() == "allocate" || decl.getName() == "deallocate");
+    };
+    struct Declaration {
+      clang::AccessSpecifier access;
+      std::vector<Overload> overloads;
+    };
+    std::vector<Declaration> declarations;
+    for (const auto *decl : record.decls()) {
+      if (const auto *templ = llvm::dyn_cast<clang::FunctionTemplateDecl>(decl)) {
+        if (templ->getTemplatedDecl()->getOverloadedOperator() == clang::OO_Call)
+          declarations.push_back({templ->getAccess(), call_operator_template(*templ)});
+        continue;
+      }
+      const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(decl);
+      // A virtual function is already declared with the other virtual functions.
+      if (!method || method->isImplicit() || method->isVirtual() ||
+          (method->getOverloadedOperator() != clang::OO_Call && !allocation(*method)))
+        continue;
+      if (method->getReturnType()->isUndeducedType() || !try_exception_suffix(*method))
+        continue;
+      const bool selected = selected_method_ &&
+          method->getCanonicalDecl() == selected_method_->getCanonicalDecl();
+      visit_signature(*method, selected);
+      Declaration declaration{method->getAccess(), {}};
+      // The selected function is declared as it is called by its symbol.
+      for (unsigned count = selected ? method->getNumParams() : required_parameters(*method);
+           count <= method->getNumParams(); ++count) {
+        std::string key = method->getNameAsString() + "(";
+        for (unsigned index = 0; index < count; ++index)
+          key += spelling(method->getParamDecl(index)->getType()) + ",";
+        declaration.overloads.push_back(
+            {key + ")" + member_qualifiers(*method), callable(*method, selected, count)});
+      }
+      declarations.push_back(std::move(declaration));
+      emitted_selected |= selected;
+    }
+    // A shorter overload that the program declares itself is not written twice: the one the
+    // program declares is the one a call finds.
+    std::set<std::string> explicit_keys;
+    for (const auto &declaration : declarations)
+      if (!declaration.overloads.empty())
+        explicit_keys.insert(declaration.overloads.back().key);
+    std::set<std::string> written;
+    for (const auto &declaration : declarations)
+      for (std::size_t index = 0; index < declaration.overloads.size(); ++index) {
+        const auto &overload = declaration.overloads[index];
+        if ((index + 1 < declaration.overloads.size() && explicit_keys.count(overload.key)) ||
+            !written.insert(overload.key).second)
+          continue;
+        members.emplace_back(declaration.access, overload.text);
+      }
+  }
+
+  // `rebind` of an allocator names the allocator template for another type. Every
+  // instantiation of it in the program must agree: `Alloc<U, Rest...>` with the same rest.
+  void policy_rebind(const clang::CXXRecordDecl &record, MemberList &members) {
+    const clang::ClassTemplateDecl *rebind = nullptr;
+    for (const auto *decl : record.decls())
+      if (const auto *templ = llvm::dyn_cast<clang::ClassTemplateDecl>(decl);
+          templ && templ->getIdentifier() && templ->getName() == "rebind")
+        rebind = templ;
+    if (!rebind)
+      return;
+    const char *reason = "its rebind member cannot be declared in a prepared package: inject "
+                         "with --include instead";
+    const clang::ClassTemplateDecl *target = nullptr;
+    std::string rest;
+    // Declaring a specialization can instantiate templates, which changes the list.
+    const std::vector<const clang::ClassTemplateSpecializationDecl *> specializations(
+        rebind->specializations().begin(), rebind->specializations().end());
+    bool found = false;
+    for (const auto *specialization : specializations) {
+      const auto *definition = specialization->getDefinition();
+      if (!definition)
+        continue;
+      const clang::TypedefNameDecl *other = nullptr;
+      for (const auto *decl : definition->decls())
+        if (const auto *alias = llvm::dyn_cast<clang::TypedefNameDecl>(decl);
+            alias && alias->getIdentifier() && alias->getName() == "other")
+          other = alias;
+      if (!other)
+        continue;
+      const auto own = specialization->getTemplateArgs().asArray();
+      const auto *result = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(
+          other->getUnderlyingType().getCanonicalType()->getAsCXXRecordDecl());
+      if (!result || own.size() != 1 || own[0].getKind() != clang::TemplateArgument::Type)
+        unsupported(record, reason);
+      const auto arguments = result->getTemplateArgs().asArray();
+      if (arguments.empty() || arguments[0].getKind() != clang::TemplateArgument::Type ||
+          arguments[0].getAsType().getCanonicalType() != own[0].getAsType().getCanonicalType())
+        unsupported(record, reason);
+      std::string text;
+      const auto add = [&](const auto &self, const clang::TemplateArgument &argument) -> void {
+        if (argument.getKind() == clang::TemplateArgument::Pack) {
+          for (const auto &element : argument.pack_elements())
+            self(self, element);
+          return;
+        }
+        if (argument.getKind() != clang::TemplateArgument::Type &&
+            argument.getKind() != clang::TemplateArgument::Integral)
+          unsupported(record, reason);
+        visit_template_arg(argument, /*complete=*/false);
+        text += (text.empty() ? "" : ", ") + (argument.getKind() == clang::TemplateArgument::Type
+                                                  ? spelling(argument.getAsType())
+                                                  : print_template_arg(argument));
+      };
+      for (std::size_t index = 1; index < arguments.size(); ++index)
+        add(add, arguments[index]);
+      const auto *templ = result->getSpecializedTemplate()->getCanonicalDecl();
+      if (found && (templ != target || text != rest))
+        unsupported(record, reason);
+      found = true;
+      target = templ;
+      rest = text;
+    }
+    if (!found)
+      return;
+    if (llvm::isa<clang::CXXRecordDecl>(target->getDeclContext()))
+      unsupported(record, reason);
+    forward_template(*target);
+    std::string name;
+    llvm::raw_string_ostream out(name);
+    out << "::";
+    target->printQualifiedName(out, policy_);
+    members.emplace_back(clang::AS_public,
+        "template<class TracerRebound> struct rebind { using other = " + name +
+        "<TracerRebound" + (rest.empty() ? "" : ", " + rest) + ">; };\n");
+    pending_siblings_.push_back(target);
+  }
+
+  // The allocator traits rebind `Alloc<int>` to `Alloc<std::_Rb_tree_node<...>>`, and those must
+  // be complete before the container is. Every specialization the program has is declared.
+  void emit_policy_siblings(const clang::CXXRecordDecl &record) {
+    auto templates = std::move(pending_siblings_);
+    pending_siblings_.clear();
+    if (const auto *special = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(&record)) {
+      const auto *templ = special->getSpecializedTemplate();
+      if (!llvm::isa<clang::CXXRecordDecl>(templ->getDeclContext()) &&
+          !header_discovery_.headerFor(*templ->getTemplatedDecl(), excluded_headers_))
+        templates.push_back(templ);
+    }
+    for (const auto *templ : templates) {
+      if (!siblings_done_.insert(templ->getCanonicalDecl()).second ||
+          header_discovery_.headerFor(*templ->getTemplatedDecl(), excluded_headers_))
+        continue;
+      std::vector<const clang::CXXRecordDecl *> siblings;
+      for (const auto *specialization : templ->getCanonicalDecl()->specializations()) {
+        const auto *definition = specialization->getDefinition();
+        const auto arguments = specialization->getTemplateArgs().asArray();
+        if (definition && !definition->isInvalidDecl() &&
+            std::none_of(arguments.begin(), arguments.end(),
+                         [](const clang::TemplateArgument &argument) {
+                           return argument.isDependent();
+                         }))
+          siblings.push_back(definition);
+      }
+      for (const auto *sibling : siblings) {
+        mark_policy(*sibling, is_deleter_only(record.getCanonicalDecl()));
+        emit_record(*sibling);
+      }
+    }
+  }
+
+  // The public member type `name` that the record declares itself.
+  static const clang::TypedefNameDecl *public_member_type(const clang::CXXRecordDecl &record,
+                                                          llvm::StringRef name) {
+    for (const auto *decl : record.decls())
+      if (const auto *alias = llvm::dyn_cast<clang::TypedefNameDecl>(decl);
+          alias && alias->getIdentifier() && alias->getName() == name &&
+          alias->getAccess() == clang::AS_public)
+        return alias;
+    return nullptr;
+  }
+
+  // A standard container with a policy of the program is rebuilt from the same headers, but
+  // from the declarations of the policy alone. Compare what the target's headers made of it, so
+  // that a package which differs fails to compile instead of reading the wrong layout.
+  std::string layout_guards() {
+    std::string source;
+    for (const auto *container : guarded_) {
+      const auto *definition = container->getDefinition();
+      if (!definition || definition->isInvalidDecl() || definition->isDependentContext())
+        continue;
+      const auto type = spelling(record_type(ast_, definition));
+      std::string escaped;
+      for (const char c : type)
+        escaped += (c == '"' || c == '\\' ? "\\" : "") + std::string(1, c);
+      const auto message = ", \"the prepared package does not reproduce the layout the target "
+                           "headers give " + escaped + ": inject with --include instead\");\n";
+      const auto &layout = ast_.getASTRecordLayout(definition);
+      source += "static_assert(sizeof(" + type + ") == " +
+                std::to_string(layout.getSize().getQuantity()) + " && alignof(" + type + ") == " +
+                std::to_string(layout.getAlignment().getQuantity()) + message;
+      // The iterator of a libstdc++ unordered container says whether its nodes cache the hash.
+      for (const char *name : {"const_iterator", "pointer"})
+        if (const auto *member = public_member_type(*definition, name))
+          source += "static_assert(__is_same(" + type + "::" + name + ", " +
+                    spelling(member->getUnderlyingType()) + ")" + message;
+    }
     return source;
   }
 
@@ -1042,6 +1600,11 @@ private:
   std::string forwards_;
   std::string declarations_;
   std::vector<NestedRequest> &late_requests_;
+  PolicyRecords &policy_records_;
+  std::vector<const clang::ClassTemplateDecl *> pending_siblings_;
+  std::unordered_set<const clang::ClassTemplateDecl *> siblings_done_;
+  std::vector<const clang::CXXRecordDecl *> guarded_;
+  std::string guards_;
   const clang::NamedDecl *first_late_dependency_ = nullptr;
 };
 
