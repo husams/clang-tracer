@@ -128,34 +128,7 @@ std::string codec_type_problem(clang::QualType type,
     const auto name =
         special->getSpecializedTemplate()->getQualifiedNameAsString();
     const auto &args = special->getTemplateArgs();
-    if (special->getSpecializedTemplate()->getName() == "basic_string" &&
-        name.rfind("std::", 0) == 0) {
-      const std::string unsupported = "unsupported string character type: " + type.getAsString();
-      if (args.size() == 0 ||
-          args[0].getKind() != clang::TemplateArgument::Type)
-        return unsupported;
-      const auto *character = args[0].getAsType()->getAs<clang::BuiltinType>();
-      if (!character || (character->getKind() != clang::BuiltinType::Char_S &&
-                         character->getKind() != clang::BuiltinType::Char_U))
-        return unsupported;
-      if (args.size() < 3)
-        return unsupported;
-      for (unsigned i = 1; i < 3; ++i) {
-        if (args[i].getKind() != clang::TemplateArgument::Type)
-          return unsupported;
-        const auto *parameter =
-            llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(
-                args[i].getAsType()->getAsCXXRecordDecl());
-        if (!parameter)
-          return unsupported;
-        const auto primary =
-            parameter->getSpecializedTemplate()->getQualifiedNameAsString();
-        if (primary.rfind("std::", 0) != 0 ||
-            primary.find(i == 1 ? "char_traits" : "allocator") ==
-                std::string::npos)
-          return unsupported;
-      }
-    }
+    // A string is judged by the schema builder, whose reason names the member.
     const auto primary = special->getSpecializedTemplate()->getName();
     if (name.rfind("std::", 0) == 0 &&
         (primary == "unique_ptr" || primary == "shared_ptr" || primary == "weak_ptr")) {
@@ -390,9 +363,10 @@ ValueSnapshotCode make_code(clang::ASTContext &ast,
     // at run time by the depth, element and byte budgets, not by the type.
     entry.schema = context_engine::build_payload_schema(
         ast, type, std::move(family), limits, access, selection,
-        context_engine::SchemaRecursion::allow);
+        context_engine::SchemaRecursion::allow, context_engine::SchemaBorrowedViews::allow);
     const auto codec = context_engine::render_payload_codec_source(
-        ast, type, access, selection, context_engine::SchemaRecursion::allow);
+        ast, type, access, selection, context_engine::SchemaRecursion::allow,
+        context_engine::SchemaBorrowedViews::allow);
     if (!entry.schema)
       entry.error = entry.schema.error;
     else if (!codec)
@@ -1108,9 +1082,13 @@ struct Scope { std::size_t mark = (tracer_snapshot_configure(@ARENA@u, @SLICE@u,
     const auto bound = [](std::uint32_t value, std::size_t fallback, std::size_t limit) {
       return std::to_string(value ? std::min<std::size_t>(value, limit) : fallback);
     };
+    // The limit on a string counts the bytes of its storage, whatever the character type.
+    const auto strings = bound(spec.snapshot_max_string_bytes(), 4096, max_snapshot_bytes);
     code.declarations += "\nnamespace tracer_snapshot_detail {\n"
         "constexpr std::size_t snapshot_items=" + bound(spec.snapshot_max_items(), 4096, context_engine::max_capture_items) + ";\n"
-        "constexpr std::size_t snapshot_strings=" + bound(spec.snapshot_max_string_bytes(), 4096, max_snapshot_bytes) + ";\n"
+        "constexpr std::size_t snapshot_strings=" + strings + ";\n"
+        "constexpr const char* string_budget_detail=\"snapshot exceeds string budget: a string holds more than " + strings + " bytes" +
+        (report_unavailable ? ": raise --max-string-bytes" : "") + "\";\n"
         "constexpr std::size_t snapshot_depth=" + bound(spec.snapshot_max_depth(), 32, context_engine::max_capture_depth) + ";\n"
         "constexpr std::size_t snapshot_bytes=" + bound(spec.snapshot_max_bytes(), max_snapshot_bytes, max_snapshot_bytes) + ";\n"
         "}\n";
@@ -1173,7 +1151,7 @@ template<class T> void encode(tracer::ValueSnapshot& snapshot, const T& value) n
     switch(writer.status()){
     case Status::bytes_exceeded: snapshot.detail="snapshot exceeds byte budget"; break;
     case Status::items_exceeded: snapshot.detail="snapshot exceeds element budget"; break;
-    case Status::string_exceeded: snapshot.detail="snapshot exceeds string budget"; break;
+    case Status::string_exceeded: snapshot.detail=string_budget_detail; break;
     case Status::depth_exceeded: snapshot.detail="snapshot exceeds depth budget"; break;
     case Status::visits_exceeded: snapshot.detail="snapshot exceeds traversal budget"; break;
     case Status::work_exceeded: snapshot.detail="snapshot exceeds encoding work budget"; break;

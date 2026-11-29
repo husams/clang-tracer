@@ -956,4 +956,47 @@ bool EventValue::matches_record_type(std::string_view name) const {
   return !descriptor_type_.empty() && descriptor_type_ == context_descriptor_type(name);
 }
 
+std::string EventValue::text() const {
+  if (const auto *narrow = std::get_if<std::string>(&data_))
+    return *narrow;
+  if (!looks_wide())
+    throw std::invalid_argument("event value is not a string");
+  const auto parts = wide_units();
+  const auto count = parts.bytes.size() / parts.width;
+  constexpr std::uint32_t replacement = 0xFFFD;
+  std::string out;
+  out.reserve(count);
+  const auto append = [&out](std::uint32_t scalar) {
+    if (scalar < 0x80) {
+      out += static_cast<char>(scalar);
+    } else if (scalar < 0x800) {
+      out += static_cast<char>(0xC0 | (scalar >> 6));
+      out += static_cast<char>(0x80 | (scalar & 0x3F));
+    } else if (scalar < 0x10000) {
+      out += static_cast<char>(0xE0 | (scalar >> 12));
+      out += static_cast<char>(0x80 | ((scalar >> 6) & 0x3F));
+      out += static_cast<char>(0x80 | (scalar & 0x3F));
+    } else {
+      out += static_cast<char>(0xF0 | (scalar >> 18));
+      out += static_cast<char>(0x80 | ((scalar >> 12) & 0x3F));
+      out += static_cast<char>(0x80 | ((scalar >> 6) & 0x3F));
+      out += static_cast<char>(0x80 | (scalar & 0x3F));
+    }
+  };
+  const auto high_surrogate = [](std::uint32_t unit) { return unit >= 0xD800 && unit <= 0xDBFF; };
+  const auto low_surrogate = [](std::uint32_t unit) { return unit >= 0xDC00 && unit <= 0xDFFF; };
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto unit = wide_unit(parts, i);
+    if (parts.width == 4) {
+      append(unit > 0x10FFFF || (unit >= 0xD800 && unit <= 0xDFFF) ? replacement : unit);
+    } else if (high_surrogate(unit) && i + 1 < count && low_surrogate(wide_unit(parts, i + 1))) {
+      append(0x10000 + ((unit - 0xD800) << 10) + (wide_unit(parts, i + 1) - 0xDC00));
+      ++i;
+    } else {
+      append(high_surrogate(unit) || low_surrogate(unit) ? replacement : unit);
+    }
+  }
+  return out;
+}
+
 } // namespace tracer_repl

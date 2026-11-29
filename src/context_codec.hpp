@@ -501,18 +501,24 @@ template <class C, class M> struct Codec<M C::*> {
     return w.end_message() && ok;
   }
 };
-// The bytes of a string in checked mode: copied out with a checked read.
+// The bytes of a string in checked mode: copied out with a checked read. A string longer
+// than the cap is cut at a whole code unit of `unit` bytes.
 inline bool checked_text(EncodeBudget &b, const char *data, std::size_t size,
-                         std::string_view &text) noexcept {
+                         std::string_view &text, std::size_t unit = 1) noexcept {
   if (!size) {
     text = {};
     return true;
   }
   // Checked mode always has a cap (--string-bytes); 0 keeps no bytes of a string.
   if (size > b.string_cap) {
-    size = b.string_cap;
+    size = b.string_cap - b.string_cap % unit;
     b.cut = "a string was shortened: raise --string-bytes (and --snapshot-slice, which also bounds it)";
     b.truncated = true;
+  }
+  // A cap below one code unit keeps none, and there is nothing to read.
+  if (!size) {
+    text = {};
+    return true;
   }
   if (b.in_scratch && b.in_scratch(data, size)) {
     text = std::string_view(data, size);
@@ -544,6 +550,56 @@ template <> struct Codec<std::string_view> {
       return checked_text(b, v.data(), v.size(), text) && w.string(f, text);
     }
     return w.string(f, v);
+  }
+};
+// A string or view of wchar_t, char16_t or char32_t is a record of its code units exactly as
+// stored: no conversion, no validation (an embedded NUL, an unpaired surrogate or an invalid
+// UTF-32 value is kept). `units` is in the byte order that `encoding` names; `size` is the
+// number of code units the source held, more than `units` holds only when a limit cut the
+// string. The limit counts the bytes of the code units. Field numbers match the wide string
+// messages in context_schema.cpp.
+template <class C>
+inline constexpr bool is_wide_string_unit_v =
+    std::is_same_v<C, wchar_t> || std::is_same_v<C, char16_t> || std::is_same_v<C, char32_t>;
+template <class C>
+bool write_wide_string(BoundedProtoWriter &w, std::uint32_t f, const C *data, std::size_t count,
+                       EncodeBudget &b) noexcept {
+  static_assert(is_wide_string_unit_v<C>, "only wchar_t, char16_t and char32_t strings have a wide codec");
+  static_assert(sizeof(C) == 2 || sizeof(C) == 4, "a code unit is two or four bytes");
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  constexpr std::string_view encoding = sizeof(C) == 2 ? "utf-16be" : "utf-32be";
+#else
+  constexpr std::string_view encoding = sizeof(C) == 2 ? "utf-16le" : "utf-32le";
+#endif
+  // A length in bytes that does not fit is as good as over the limit: the writer refuses it
+  // before a byte is read.
+  std::size_t bytes = 0;
+  if (__builtin_mul_overflow(count, sizeof(C), &bytes))
+    bytes = static_cast<std::size_t>(-1);
+  const char *raw = reinterpret_cast<const char *>(data);
+  std::string_view units;
+  if (b.copy) {
+    if (!checked_text(b, raw, bytes, units, sizeof(C)))
+      return false;
+  } else {
+    units = std::string_view(raw, bytes);
+  }
+  if (!w.begin_message(f))
+    return false;
+  const bool ok = w.label(1, encoding) && w.u64(2, sizeof(C)) && w.string(3, units) &&
+                  w.u64(4, count);
+  return w.end_message() && ok;
+}
+template <class C, class T, class A> struct Codec<std::basic_string<C, T, A>> {
+  static bool write(BoundedProtoWriter &w, std::uint32_t f, const std::basic_string<C, T, A> &v,
+                    EncodeBudget &b) noexcept {
+    return write_wide_string(w, f, v.data(), v.size(), b);
+  }
+};
+template <class C, class T> struct Codec<std::basic_string_view<C, T>> {
+  static bool write(BoundedProtoWriter &w, std::uint32_t f, std::basic_string_view<C, T> v,
+                    EncodeBudget &b) noexcept {
+    return write_wide_string(w, f, v.data(), v.size(), b);
   }
 };
 template <class T> struct Codec<T *> {
