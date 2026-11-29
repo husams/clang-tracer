@@ -1,7 +1,7 @@
 """Capture records that contain themselves: trees, lists and shared graphs (issue #180).
 
 A target calls one function per case with a populated structure. Each case is captured
-through a prepared package, the tree also through a direct injection, and every node is
+through a prepared package and through a direct injection (`--include`), and every node is
 read back from the event: by field, and as a typed value where the graph can be rebuilt.
 A chain longer than the depth budget keeps the nodes before the cut, a cycle is cut at the
 object that is met again, and an object that two pointers own is captured once.
@@ -264,8 +264,6 @@ CASES = {
                'f.entries[1].folder || f.named.at("alias").named.at("inner").id != 5) '
                'throw std::runtime_error("typed folder"); '),
 }
-# The direct route captures public members and standard containers: the by-value tree.
-DIRECT = {"tree": ("TreeNode", TREE), "leaf": ("TreeNode", LEAF)}
 
 
 def main():
@@ -309,6 +307,11 @@ def main():
                                          target.stdout.readline().strip())
                     assert ready, "target did not start"
                     script, names = "", {}
+                    if route == "direct":
+                        # A prepared package declares the records of its probe; here the
+                        # typed conversions come from importing them.
+                        types = sorted({f"--type rec::{record}" for record, _ in cases.values()})
+                        script += f'%cpp import "{root}/recursive.hpp" {" ".join(types)}\n'
                     for name, (record, _) in cases.items():
                         if route == "prepared":
                             selector = f"rec::f_{name}(const rec::{record} &)"
@@ -347,7 +350,7 @@ def main():
                         target.wait(timeout=20)
 
         trace("prepared", CASES)
-        trace("direct", DIRECT)
+        trace("direct", CASES)
 
 
 if __name__ == "__main__":

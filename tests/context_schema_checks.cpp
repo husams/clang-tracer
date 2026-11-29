@@ -1657,6 +1657,10 @@ struct WithUnnamed { struct { int x; } inner; };
 struct WithUnnamedArray { struct { int x; } items[2]; };
 typedef struct { int y; } Named;
 struct WithNamed { Named named; };
+struct WithAnonymousEnumBits { enum { p, q } anon_ : 2; };
+class WithPrivateType { struct Inner { int a; }; Inner inner_; public: int pub; };
+struct PlainRecord { int a; };
+struct JsonNames { int count; int count_; int plain; int fooBar; int foo_bar; int field_9; };
 )cpp", arguments, "capture-install-fixture.cc");
   if (!capture_ast || capture_ast->getDiagnostics().hasErrorOccurred())
     throw std::runtime_error("capture install fixture failed to parse");
@@ -1693,6 +1697,59 @@ struct WithNamed { Named named; };
       throw std::runtime_error("std::error_code member has no codec: " + code.error);
   }
   expect_codec_error("WithUnnamedArray", CodecAccess::snapshot_members, unnamed_record);
+  // No source can spell the enumeration of such a bit-field.
+  expect_codec_error("WithAnonymousEnumBits", CodecAccess::snapshot_members,
+                     "bit-field of an unnamed enumeration cannot be captured: anon_");
+  // A type only its class can name is reached through an alias; one anyone can name is not.
+  const auto private_codec = capture_codec("WithPrivateType", CodecAccess::snapshot_members);
+  if (!private_codec || private_codec.source.find("GrantType<") == std::string::npos)
+    throw std::runtime_error("a private nested type was not named through an alias: " +
+                             private_codec.error);
+  const auto plain_codec = capture_codec("PlainRecord", CodecAccess::snapshot_members);
+  if (!plain_codec || plain_codec.source.find("GrantType<") != std::string::npos)
+    throw std::runtime_error("an accessible type was named through an alias: " + plain_codec.error);
+  {
+    // A snapshot field keeps its own name unless another one conflicts with it in JSON or
+    // the name looks like a generated one; those are numbered, with the name as json_name.
+    SchemaRecordFinder finder;
+    finder.name = "JsonNames";
+    finder.TraverseDecl(capture_context.getTranslationUnitDecl());
+    if (!finder.record)
+      throw std::runtime_error("JsonNames fixture record is absent");
+    StateFamilyKey family;
+    family.source_lineage_id[0] = 0x61;
+    family.cpp_state_type = "JsonNames";
+    family.cpp_scope_type = "tracer::EventValueSnapshot";
+    const auto names = build_payload_schema(
+        capture_context, clang::QualType(finder.record->getTypeForDecl(), 0), family, {},
+        CodecAccess::snapshot_members);
+    if (!names)
+      throw std::runtime_error("JsonNames schema failed: " + names.error);
+    google::protobuf::FileDescriptorSet descriptors;
+    if (!descriptors.ParseFromString(names.record->descriptor_set))
+      throw std::runtime_error("JsonNames descriptor set did not parse");
+    google::protobuf::DescriptorPool names_pool;
+    for (const auto &file : descriptors.file())
+      if (!names_pool.BuildFile(file))
+        throw std::runtime_error("JsonNames descriptors failed validation");
+    std::size_t checked = 0;
+    for (const auto &file : descriptors.file())
+      for (const auto &message : file.message_type()) {
+        if (message.field_size() != 6)
+          continue;
+        ++checked;
+        for (const auto &field : message.field()) {
+          const bool alone = field.json_name().empty();
+          const auto &wanted = alone ? field.name() : field.json_name();
+          const bool unique = wanted == "plain";
+          if (alone != unique || (!alone && field.name() != "field_" + std::to_string(field.number())))
+            throw std::runtime_error("wrong name for snapshot field " + wanted + ": " +
+                                     field.name() + " / " + field.json_name());
+        }
+      }
+    if (checked != 1)
+      throw std::runtime_error("JsonNames message not found in the descriptor");
+  }
   google::protobuf::DescriptorPool pool;
   google::protobuf::FileDescriptorSet definitions;
   if (!definitions.ParseFromString(schema.record->descriptor_set))

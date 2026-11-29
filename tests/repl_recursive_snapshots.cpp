@@ -291,6 +291,35 @@ void mutual_recursion() {
           "private recursive members differ");
 }
 
+// A class whose nested types, enumerations and bit-fields are private.
+void private_nested_types() {
+  Vault vault;
+  vault.shown = 7;
+  const auto captured = capture(vault);
+  require(captured.ok && captured.cut.empty(), "a record with private nested types was not captured");
+  const auto value = decode(generated::Vault, captured.payload);
+  require(value.field("shown").as<int>() == 7, "the public member differs");
+  const auto &slot = value.field("slot_");
+  require(slot.field("id").as<int>() == 1 && slot.field("label").as<std::string>() == "one",
+          "a private nested record differs");
+  const auto &slots = value.field("slots_");
+  require(slots.container_role() == "vector" && slots.size() == 2 &&
+              slots.at(0).field("id").as<int>() == 2 &&
+              slots.at(0).field("label").as<std::string>() == "two" &&
+              slots.at(1).field("id").as<int>() == 3 &&
+              slots.at(1).field("label").as<std::string>() == "three",
+          "a private vector of a private nested record differs");
+  const auto &boxed = value.field("boxed_");
+  require(boxed.field("copies").as<int>() == 40 && boxed.field("item").field("id").as<int>() == 4 &&
+              boxed.field("item").field("label").as<std::string>() == "four",
+          "a private nested template specialization differs");
+  require(value.field("mode_").as<int>() == 2, "a private enumeration bit-field differs");
+  require(value.field("gate_").as<int>() == 1, "an atomic of a private enumeration differs");
+  require(value.field("level_").as<int>() == 2, "an unscoped enumeration bit-field differs");
+  require(value.field("flag_").as<bool>() && !value.field("off_").as<bool>(),
+          "a bool bit-field differs");
+}
+
 // The record inside containers of containers.
 void nested_containers() {
   Grid root;
@@ -598,6 +627,7 @@ int main() {
     populated_tree();
     unique_list();
     mutual_recursion();
+    private_nested_types();
     nested_containers();
     cycles_and_aliases();
     depth_cut();
