@@ -310,6 +310,194 @@ struct Tree { int v = 1; Raw m; std::vector<Tree> kids; };
   }
 }
 
+// A base the record holds more than once (issue #179): the descriptor and the generated codec
+// walk the same subobjects, so their field numbers agree, for both ways of reading members.
+void verify_repeated_base_schema(const std::vector<std::string> &arguments) {
+  const std::string source = R"cpp(
+#include <cstdint>
+#include <mutex>
+namespace repeated {
+struct DBase { int b = 0; };
+struct DLeft : DBase { DLeft() { b = 11; } };
+struct DRight : DBase { DRight() { b = 22; } };
+struct Diamond3 : DLeft, DRight { int own = 33; };
+struct VBase { int v = 7; };
+struct VLeft : virtual VBase { int l = 11; };
+struct VRight : virtual VBase { int r = 22; };
+struct VDiamond : VLeft, VRight { int own = 33; };
+struct MLeft : virtual DBase { MLeft() { b = 44; } };
+struct Mixed : MLeft, DLeft { int own = 55; };
+struct DMid : DLeft { DMid() { b = 99; } int m = 5; };
+struct Deep4 : DMid, Diamond3 { int own2 = 77; };
+struct HoldsDiamond { int pre = 1; Diamond3 d; int post = 2; };
+struct MBase { std::mutex m; int k = 1; };
+struct ML : MBase {};
+struct MR : MBase {};
+struct MDiamond : ML, MR { int own = 3; };
+}
+)cpp";
+  auto ast = clang::tooling::buildASTFromCodeWithArgs(
+      source, arguments, "repeated-base-schema-fixture.cc");
+  if (!ast || ast->getDiagnostics().hasErrorOccurred())
+    throw std::runtime_error("repeated base schema fixture failed to parse");
+  using Fields = std::vector<std::pair<std::string, std::uint32_t>>;
+  struct Expected {
+    const char *record;
+    Fields fields;
+    // Source text that comes in this order in the codec of the record.
+    std::vector<std::string> order_direct, order_snapshot;
+  };
+  const Fields diamond3{{"repeated::DLeft::DBase::b", 1}, {"repeated::DRight::DBase::b", 2},
+                        {"own", 3}};
+  const std::vector<Expected> cases{
+      {"Diamond3", diamond3,
+       {"static_cast<const ::repeated::DLeft&>(value)", "static_cast<const ::repeated::DRight&>(value)",
+        "value.own"},
+       {"((const ::repeated::DLeft&)value)", "((const ::repeated::DRight&)value)", "value.own"}},
+      // The virtual base is one subobject: it keeps its plain name and is written once.
+      {"VDiamond", {{"v", 1}, {"l", 2}, {"r", 3}, {"own", 4}},
+       {"static_cast<const ::repeated::VBase&>", "static_cast<const ::repeated::VRight&>(value)",
+        "value.own"},
+       {"((const ::repeated::VBase&)", "((const ::repeated::VRight&)value)", "value.own"}},
+      // A virtual base and a non-virtual one of the same record are two subobjects.
+      {"Mixed", {{"repeated::MLeft::DBase::b", 1}, {"repeated::DLeft::DBase::b", 2}, {"own", 3}},
+       {"static_cast<const ::repeated::MLeft&>(value)", "static_cast<const ::repeated::DLeft&>(value)",
+        "value.own"},
+       {"((const ::repeated::MLeft&)value)", "((const ::repeated::DLeft&)value)", "value.own"}},
+      {"Deep4",
+       {{"repeated::DMid::DLeft::DBase::b", 1},
+        {"m", 2},
+        {"repeated::Diamond3::DLeft::DBase::b", 3},
+        {"repeated::Diamond3::DRight::DBase::b", 4},
+        {"own", 5},
+        {"own2", 6}},
+       {"static_cast<const ::repeated::DMid&>(value)", "static_cast<const ::repeated::Diamond3&>(value)",
+        "value.own2"},
+       {"((const ::repeated::DMid&)value)", "((const ::repeated::Diamond3&)value)", "value.own2"}},
+      {"HoldsDiamond", {{"pre", 1}, {"d", 2}, {"post", 3}},
+       {"value.pre", "value.d", "value.post"}, {"value.pre", "value.d", "value.post"}},
+  };
+  const auto find_record = [&](const std::string &name) {
+    SchemaRecordFinder finder;
+    finder.name = "repeated::" + name;
+    finder.TraverseDecl(ast->getASTContext().getTranslationUnitDecl());
+    assert(finder.record);
+    return finder.record;
+  };
+  const auto count_of = [](const std::string &text, const std::string &part) {
+    std::size_t count = 0;
+    for (auto at = text.find(part); at != std::string::npos; at = text.find(part, at + 1))
+      ++count;
+    return count;
+  };
+  // What the codec of one record writes: its own body, up to the end of the function.
+  const auto body_of = [](const std::string &source, const std::string &record) {
+    const auto head = "Codec<::repeated::" + record + ">::write_fields(";
+    const auto start = source.find("inline bool " + head);
+    assert(start != std::string::npos);
+    return source.substr(start, source.find("return true;", start) - start);
+  };
+  const auto compiles = [&](const std::string &generated, const char *name) {
+    auto codec_ast = clang::tooling::buildASTFromCodeWithArgs(
+        "#include \"context_codec.hpp\"\n" + source + generated, arguments,
+        std::string("repeated-base-") + name + "-codec-fixture.cc");
+    if (!codec_ast || codec_ast->getDiagnostics().hasErrorOccurred())
+      throw std::runtime_error(std::string("generated codec did not compile: ") + name);
+  };
+  for (const auto access : {CodecAccess::public_members, CodecAccess::snapshot_members}) {
+    const bool direct = access == CodecAccess::public_members;
+    for (const auto &expected : cases) {
+      const auto *record = find_record(expected.record);
+      const auto type = clang::QualType(record->getTypeForDecl(), 0);
+      StateFamilyKey family;
+      family.source_lineage_id[0] = 0x61;
+      family.cpp_state_type = std::string("repeated::") + expected.record;
+      family.cpp_scope_type = "repeated::Scope";
+      const auto schema = build_payload_schema(ast->getASTContext(), type, family, {}, access);
+      if (!schema)
+        throw std::runtime_error(std::string("repeated base schema failed: ") + expected.record +
+                                 ": " + schema.error);
+      const auto &message = *schema.record->root->fields[0].message;
+      if (message.fields.size() != expected.fields.size())
+        throw std::runtime_error(std::string("unexpected field count in ") + expected.record);
+      for (std::size_t i = 0; i < expected.fields.size(); ++i)
+        if (message.fields[i].name != expected.fields[i].first ||
+            message.fields[i].number != expected.fields[i].second)
+          throw std::runtime_error(std::string("unexpected field ") + message.fields[i].name +
+                                   " in " + expected.record);
+      const auto codec = render_payload_codec_source(ast->getASTContext(), type, access, {});
+      if (!codec)
+        throw std::runtime_error(std::string("repeated base codec failed: ") + expected.record +
+                                 ": " + codec.error);
+      assert(codec.error.find("repeated non-virtual") == std::string::npos);
+      const auto body = body_of(codec.source, expected.record);
+      assert(count_of(body, "field_number++") == expected.fields.size());
+      std::size_t at = 0;
+      for (const auto &part : direct ? expected.order_direct : expected.order_snapshot) {
+        const auto found = body.find(part, at);
+        if (found == std::string::npos)
+          throw std::runtime_error("codec of " + std::string(expected.record) + " lacks " + part);
+        at = found + part.size();
+      }
+      compiles(codec.source, expected.record);
+    }
+    // The record that holds a diamond keeps its own numbers, and the diamond its own.
+    {
+      const auto type = clang::QualType(find_record("HoldsDiamond")->getTypeForDecl(), 0);
+      StateFamilyKey family;
+      family.source_lineage_id[0] = 0x62;
+      family.cpp_state_type = "repeated::HoldsDiamond";
+      family.cpp_scope_type = "repeated::Scope";
+      const auto schema = build_payload_schema(ast->getASTContext(), type, family, {}, access);
+      assert(schema);
+      const auto &held = schema.record->root->fields[0].message->fields[1].message;
+      assert(held && held->fields.size() == diamond3.size());
+      for (std::size_t i = 0; i < diamond3.size(); ++i)
+        assert(held->fields[i].name == diamond3[i].first && held->fields[i].number == diamond3[i].second);
+      const auto codec = render_payload_codec_source(ast->getASTContext(), type, access, {});
+      assert(codec);
+      assert(count_of(body_of(codec.source, "Diamond3"), "field_number++") == diamond3.size());
+    }
+    // Members left out inside a repeated base are named by the path, and keep their numbers.
+    {
+      const auto type = clang::QualType(find_record("MDiamond")->getTypeForDecl(), 0);
+      StateFamilyKey family;
+      family.source_lineage_id[0] = 0x63;
+      family.cpp_state_type = "repeated::MDiamond";
+      family.cpp_scope_type = "repeated::Scope";
+      CapturePlan plan;
+      SnapshotFieldSelection selection;
+      selection.plan = &plan;
+      const auto schema =
+          build_payload_schema(ast->getASTContext(), type, family, {}, access, selection);
+      if (!schema)
+        throw std::runtime_error("repeated base partial schema failed: " + schema.error);
+      assert(!plan.conflict);
+      const auto &message = *schema.record->root->fields[0].message;
+      const Fields kept{{"repeated::ML::MBase::k", 2}, {"repeated::MR::MBase::k", 4}, {"own", 5}};
+      assert(message.fields.size() == kept.size());
+      for (std::size_t i = 0; i < kept.size(); ++i)
+        assert(message.fields[i].name == kept[i].first && message.fields[i].number == kept[i].second);
+      assert(message.unavailable.size() == 2);
+      assert(message.unavailable[0].name == "repeated::ML::MBase::m" &&
+             message.unavailable[0].owner == "repeated::ML::MBase" &&
+             message.unavailable[0].number == 1);
+      assert(message.unavailable[1].name == "repeated::MR::MBase::m" &&
+             message.unavailable[1].owner == "repeated::MR::MBase" &&
+             message.unavailable[1].number == 3);
+      const auto codec = render_payload_codec_source(ast->getASTContext(), type, access, selection);
+      if (!codec)
+        throw std::runtime_error("repeated base partial codec failed: " + codec.error);
+      const auto body = body_of(codec.source, "MDiamond");
+      assert(count_of(body, "field_number++") == kept.size());
+      assert(count_of(body, "++field_number;") == 2);
+      const auto skipped = body.find("++field_number;");
+      assert(skipped < body.find("field_number++") && body.find("value.own") > skipped);
+      compiles(codec.source, "MDiamond");
+    }
+  }
+}
+
 namespace {
 // Records that contain themselves (issue #180): admitted only where the caller
 // asks for it, described as a finite graph, and encoded by codecs that call
@@ -1522,6 +1710,7 @@ struct WideState : tracer::shared_state<Scope> { __int128 wide; Big big; };
   verify_standard_value_schema(arguments);
   verify_context_schema_roundtrip();
   verify_partial_schema(arguments);
+  verify_repeated_base_schema(arguments);
 }
 } // namespace tracer::context_engine
 
