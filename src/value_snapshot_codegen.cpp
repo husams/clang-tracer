@@ -375,10 +375,11 @@ ValueSnapshotCode make_code(clang::ASTContext &ast,
     entry.schema = context_engine::build_payload_schema(
         ast, type, std::move(family), limits, access, selection,
         context_engine::SchemaRecursion::allow, context_engine::SchemaBorrowedViews::allow,
-        context_engine::SchemaPolicies::any);
+        context_engine::SchemaMapKeys::any, context_engine::SchemaPolicies::any);
     const auto codec = context_engine::render_payload_codec_source(
         ast, type, access, selection, context_engine::SchemaRecursion::allow,
-        context_engine::SchemaBorrowedViews::allow, context_engine::SchemaPolicies::any);
+        context_engine::SchemaBorrowedViews::allow, context_engine::SchemaMapKeys::any,
+        context_engine::SchemaPolicies::any);
     if (!entry.schema)
       entry.error = entry.schema.error;
     else if (!codec)

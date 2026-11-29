@@ -993,6 +993,23 @@ template <class... T> struct EventCodec<std::variant<T...>> {
   }
 };
 
+// A pair and a tuple are captured as records: `first` and `second`, and `item_0`, `item_1`, ...
+template <class A, class B> struct EventCodec<std::pair<A, B>> {
+  static std::pair<A, B> decode(const EventValue &value) {
+    return std::pair<A, B>(value.field("first").template as<A>(),
+                           value.field("second").template as<B>());
+  }
+};
+template <class... T> struct EventCodec<std::tuple<T...>> {
+  template <std::size_t... I>
+  static std::tuple<T...> decode_items(const EventValue &value, std::index_sequence<I...>) {
+    return std::tuple<T...>(value.field("item_" + std::to_string(I)).template as<T>()...);
+  }
+  static std::tuple<T...> decode(const EventValue &value) {
+    return decode_items(value, std::index_sequence_for<T...>{});
+  }
+};
+
 template <class T, class Allocator>
 struct EventCodec<std::vector<T, Allocator>> {
   static void fill(const EventValue &value, std::vector<T, Allocator> &result) {

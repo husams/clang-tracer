@@ -194,6 +194,11 @@ enum class SchemaBorrowedViews { reject, allow };
 // generic payload is copied and decoded back into typed objects inside the target, where the
 // policies of the program would run, so `standard` admits the library defaults only.
 enum class SchemaPolicies { standard, any };
+// Whether a map may be keyed by any type that can itself be captured. A retained context
+// payload is read by the receiver, which identifies an entry by a scalar key (queries,
+// truncation paths), so it keeps the scalar rule; a value snapshot is read back as key/value
+// entries and admits any key.
+enum class SchemaMapKeys { scalar, any };
 
 // The members one generated capture unit leaves out, with the reason. The schema
 // builder fills it; the codec generator and the type check read it, so the
@@ -225,6 +230,7 @@ SchemaResult build_payload_schema(clang::ASTContext &, clang::QualType payload,
                                   const SnapshotFieldSelection & = {},
                                   SchemaRecursion = SchemaRecursion::reject,
                                   SchemaBorrowedViews = SchemaBorrowedViews::reject,
+                                  SchemaMapKeys = SchemaMapKeys::scalar,
                                   SchemaPolicies = SchemaPolicies::standard);
 // Emits owner-side Codec<T> specializations from declarations. The caller
 // appends this source to the checked owner compilation unit; no user mappings.
@@ -263,6 +269,7 @@ CodecSourceResult render_payload_codec_source(clang::ASTContext &,
                                               const SnapshotFieldSelection & = {},
                                               SchemaRecursion = SchemaRecursion::reject,
                                               SchemaBorrowedViews = SchemaBorrowedViews::reject,
+                                              SchemaMapKeys = SchemaMapKeys::scalar,
                                               SchemaPolicies = SchemaPolicies::standard);
 // True for a value type of the standard library that a payload captures through an adapter
 // instead of through its members: std::chrono::duration and time_point, std::complex,
