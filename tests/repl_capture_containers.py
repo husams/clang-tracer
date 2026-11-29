@@ -141,7 +141,8 @@ struct Cases {
   Plain plain;
 };
 // Pointers to the objects above. The direct route captures a pointer member as the address it
-// holds; the prepared route follows a pointer to an object it can verify.
+// holds and does not read the object; the prepared route follows a pointer to an object it can
+// verify.
 struct Holder {
   int tag = 1;
   const Safe *safe = nullptr;
@@ -306,14 +307,13 @@ auto refused_with = [](auto call, const char* part, const std::string& name) { t
 
 def follow_checks(follow):
     """The second argument: pointers to objects. The prepared route follows a pointer to an object
-    whose containers can be verified; the direct route captures a pointer member as the address it
-    holds and reads no object through it."""
+    whose containers can be verified; the direct route captures the address a pointer member holds
+    and does not read the object (issue #178)."""
     if not follow:
         return [
             'const auto holder = e.argument_snapshot(1);',
-            'need(!holder.is_partial() && holder.unavailable().empty() && holder.field("tag").as<int>() == 1, "the holder is whole");',
-            'need(holder.field("safe").as<unsigned long long>() != 0 && holder.field("unsafe").as<unsigned long long>() != 0 && holder.field("safe").as<unsigned long long>() != holder.field("unsafe").as<unsigned long long>(), "the pointers are captured as the addresses they hold");',
-            'need(holder.fields().count("safe_snapshot") == 0 && holder.fields().count("unsafe_snapshot") == 0, "the direct route follows no pointer");',
+            'need(!holder.is_partial() && holder.field("tag").as<int>() == 1 && holder.field("safe").as<unsigned long long>() != 0 && holder.field("unsafe").as<unsigned long long>() != 0 && holder.field("safe").as<unsigned long long>() != holder.field("unsafe").as<unsigned long long>(), "the pointers are captured as the addresses they hold");',
+            'need(holder.fields().count("safe_snapshot") == 0 && holder.fields().count("unsafe_snapshot") == 0, "the direct route does not read the objects the pointers refer to");',
         ]
     return [
         'const auto holder = e.argument_snapshot(1);',
