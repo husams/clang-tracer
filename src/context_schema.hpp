@@ -188,6 +188,12 @@ enum class SchemaRecursion { reject, allow };
 // admit it. A value snapshot is encoded while the call is live, so the view's storage is
 // still there; a retained payload outlives it and rejects the view.
 enum class SchemaBorrowedViews { reject, allow };
+// Which container allocators, comparators, hashes, equalities and unique_ptr deleters a payload
+// admits. A captured value is only read where it lives: it is iterated and its bytes are
+// copied, and no policy is ever called, so `any` admits them all. A retained state or a
+// generic payload is copied and decoded back into typed objects inside the target, where the
+// policies of the program would run, so `standard` admits the library defaults only.
+enum class SchemaPolicies { standard, any };
 
 // The members one generated capture unit leaves out, with the reason. The schema
 // builder fills it; the codec generator and the type check read it, so the
@@ -218,7 +224,8 @@ SchemaResult build_payload_schema(clang::ASTContext &, clang::QualType payload,
                                   CodecAccess = CodecAccess::public_members,
                                   const SnapshotFieldSelection & = {},
                                   SchemaRecursion = SchemaRecursion::reject,
-                                  SchemaBorrowedViews = SchemaBorrowedViews::reject);
+                                  SchemaBorrowedViews = SchemaBorrowedViews::reject,
+                                  SchemaPolicies = SchemaPolicies::standard);
 // Emits owner-side Codec<T> specializations from declarations. The caller
 // appends this source to the checked owner compilation unit; no user mappings.
 CodecSourceResult render_state_codec_source(const clang::CXXRecordDecl &);
@@ -255,7 +262,8 @@ CodecSourceResult render_payload_codec_source(clang::ASTContext &,
                                               CodecAccess = CodecAccess::public_members,
                                               const SnapshotFieldSelection & = {},
                                               SchemaRecursion = SchemaRecursion::reject,
-                                              SchemaBorrowedViews = SchemaBorrowedViews::reject);
+                                              SchemaBorrowedViews = SchemaBorrowedViews::reject,
+                                              SchemaPolicies = SchemaPolicies::standard);
 // True for a value type of the standard library that a payload captures through an adapter
 // instead of through its members: std::chrono::duration and time_point, std::complex,
 // std::bitset, std::atomic, std::reference_wrapper, std::function, std::error_code,

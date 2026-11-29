@@ -137,6 +137,59 @@ struct Key { int number = 0; };
 struct Table { std::set<Key> values; };
 }
 ''')
+        # Container policies (issue #174): policies that hold nothing are made from nothing by
+        # the typed conversion; one that holds state, or has no default constructor, is not mapped.
+        (headers / "policies.hpp").write_text('''#pragma once
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+#if defined(__has_include)
+#if __has_include(<memory_resource>)
+#include <memory_resource>
+#define POLICY_HAS_PMR 1
+#endif
+#endif
+namespace policy_check {
+#ifdef POLICY_HAS_PMR
+template <class T> using PmrVector = std::pmr::vector<T>;
+inline constexpr bool has_pmr = true;
+#else
+// A toolchain without <memory_resource> (GCC 8's libstdc++) keeps the check, on a plain vector.
+template <class T> using PmrVector = std::vector<T>;
+inline constexpr bool has_pmr = false;
+#endif
+template <class T> struct Arena {
+    using value_type = T;
+    Arena() = default;
+    template <class U> Arena(const Arena<U>&) {}
+    T* allocate(std::size_t n) { return std::allocator<T>().allocate(n); }
+    void deallocate(T* p, std::size_t n) { std::allocator<T>().deallocate(p, n); }
+    bool operator==(const Arena&) const { return true; }
+    bool operator!=(const Arena&) const { return false; }
+};
+template <class T> struct Pool {
+    using value_type = T;
+    int id = 0;
+    Pool() = default;
+    template <class U> Pool(const Pool<U>& other) : id(other.id) {}
+    T* allocate(std::size_t n) { return std::allocator<T>().allocate(n); }
+    void deallocate(T* p, std::size_t n) { std::allocator<T>().deallocate(p, n); }
+    bool operator==(const Pool&) const { return true; }
+    bool operator!=(const Pool&) const { return false; }
+};
+struct Ordered { std::set<int, std::greater<int>> values; };
+struct Arenas {
+    std::vector<int, Arena<int>> values;
+    std::basic_string<char, std::char_traits<char>, Arena<char>> text;
+};
+struct FunctionOrdered { std::set<int, bool (*)(int, int)> values; };
+struct Pooled { std::vector<int, Pool<int>> values; };
+struct Pmr { PmrVector<int> values; };
+}
+''')
         settings = f'%cpp options add "-I{headers}" "-DREPL_APP_VERSION=7"\n'
         code = '''using tracer_repl::EventValue;
 EventValue address_value{EventValue::Object{{"city",EventValue{std::string("Paris")}}, {"postal_code",EventValue{std::int64_t{75001}}}}, "application::Address"};
@@ -354,6 +407,32 @@ std::cout << "decoder-error-state-and-selection-ok" << std::endl;
         assert decoder.returncode != 0
         assert "decoder-error-state-and-selection-ok" in decoder.stdout, (decoder.stdout, decoder.stderr)
         assert "--type" in decoder.stderr, decoder.stderr
+        policies = run(settings + '''%cpp import "policies.hpp" --type policy_check::Ordered --type policy_check::Arenas
+using tracer_repl::EventValue;
+auto ints = [](std::initializer_list<int> values) { EventValue::Array items; for (int v : values) items.push_back(EventValue{std::int64_t{v}}); return EventValue{std::move(items)}; };
+EventValue ordered_value{EventValue::Object{{"values", ints({1, 3})}}, "policy_check::Ordered"};
+auto ordered = ordered_value.as<policy_check::Ordered>();
+if (ordered.values.size() != 2 || *ordered.values.begin() != 3) throw std::runtime_error("a set with std::greater was not rebuilt in its order");
+EventValue arenas_value{EventValue::Object{{"values", ints({4, 5})}, {"text", EventValue{std::string("arena")}}}, "policy_check::Arenas"};
+auto arenas = arenas_value.as<policy_check::Arenas>();
+if (arenas.values.size() != 2 || arenas.values[1] != 5 || arenas.text != "arena") throw std::runtime_error("a container with a stateless allocator was not rebuilt");
+std::cout << "policy-mappings-ok" << std::endl;
+%cpp import "policies.hpp" --type policy_check::Pmr
+EventValue pmr_value{EventValue::Object{{"values", ints({6, 7})}}, "policy_check::Pmr"};
+auto pmr = pmr_value.as<policy_check::Pmr>();
+if (pmr.values.size() != 2 || pmr.values[0] != 6) throw std::runtime_error("a pmr vector was not rebuilt");
+std::cout << (policy_check::has_pmr ? "pmr-mapping-ok" : "pmr-mapping-skipped") << std::endl;
+''')
+        assert policies.returncode == 0, (policies.stdout, policies.stderr)
+        assert "policy-mappings-ok" in policies.stdout, (policies.stdout, policies.stderr)
+        # Only a toolchain with <memory_resource> runs the pmr check (not GCC 8's libstdc++).
+        assert "pmr-mapping-ok" in policies.stdout or "pmr-mapping-skipped" in policies.stdout, \
+            (policies.stdout, policies.stderr)
+        for name, culprit in (("FunctionOrdered", "bool (*)(int, int)"), ("Pooled", "Pool<int>")):
+            refused = run(settings + f'%cpp import "policies.hpp" --type policy_check::{name}\n')
+            assert refused.returncode != 0, (name, refused.stdout, refused.stderr)
+            assert "holds state or cannot be default-constructed" in refused.stderr, refused.stderr
+            assert culprit in refused.stderr, (name, refused.stderr)
         startup = run('''%cpp import "types.hpp" --type application::Order
 ''' + code, True, (f"-I{headers}", "-DREPL_APP_VERSION=7", "-Wall", "-Wextra"))
         assert startup.returncode == 0, (startup.stdout, startup.stderr)

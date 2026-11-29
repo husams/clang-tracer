@@ -370,6 +370,16 @@ public:
     const detail::PointeeScope scope;
     return EventCodec<std::remove_cv_t<T>>::decode(*this);
   }
+  // Adds the decoded elements to a container you built, so that its comparator, hash,
+  // equality or allocator is the one you gave it. as<Container>() default-constructs the
+  // container, which is only right for a policy that holds no state. The container is
+  // returned; pass an empty one.
+  template <class C>
+  C &into(C &container) const {
+    const detail::PointeeScope scope;
+    EventCodec<std::remove_cv_t<C>>::fill(*this, container);
+    return container;
+  }
 
 private:
   template <class T, class Enable> friend struct EventCodec;
@@ -383,6 +393,15 @@ private:
     static constexpr std::string_view known[] = {"std::wstring",      "std::u16string",
                                                  "std::u32string",    "std::wstring_view",
                                                  "std::u16string_view", "std::u32string_view"};
+    // A string with an allocator of its own keeps its full name: std::basic_string<char16_t,
+    // std::char_traits<char16_t>, Arena<char16_t>>, with the library's inline namespace when
+    // the compiler spells one.
+    static constexpr std::string_view spelled[] = {
+        "std::basic_string<wchar_t,",           "std::basic_string<char16_t,",
+        "std::basic_string<char32_t,",          "std::__cxx11::basic_string<wchar_t,",
+        "std::__cxx11::basic_string<char16_t,", "std::__cxx11::basic_string<char32_t,",
+        "std::__1::basic_string<wchar_t,",      "std::__1::basic_string<char16_t,",
+        "std::__1::basic_string<char32_t,"};
     if (!type_.empty()) {
       std::string_view type = type_;
       if (type.substr(0, 2) == "::")
@@ -390,6 +409,9 @@ private:
       bool wide_type = false;
       for (const auto name : known)
         wide_type = wide_type || type == name;
+      for (const auto prefix : spelled)
+        wide_type = wide_type || (type.size() > prefix.size() && type.substr(0, prefix.size()) == prefix &&
+                                  type.back() == '>');
       if (!wide_type)
         return false;
     }
@@ -884,15 +906,67 @@ template <class C, class M> struct EventCodec<M C::*> {
   }
 };
 
+namespace detail {
+// A policy object (allocator, comparator, hash, equality) that a typed conversion can make
+// from nothing: the capture holds no state of it, so the conversion default-constructs it.
+// std::pmr::polymorphic_allocator holds a pointer to a memory resource, so it is not empty,
+// but its default constructor takes the default resource, which is what a container that
+// the program default-constructs gets too. It is recognized by its interface so that this
+// header need not include <memory_resource>.
+template <class P, class = void> struct polymorphic_allocator_like : std::false_type {};
+template <class P>
+struct polymorphic_allocator_like<
+    P, std::void_t<decltype(std::declval<const P &>().resource()),
+                   decltype(std::declval<const P &>().select_on_container_copy_construction())>>
+    : std::is_default_constructible<P> {};
+template <class P>
+inline constexpr bool stateless_policy =
+    (std::is_empty_v<P> && std::is_default_constructible_v<P>) ||
+    polymorphic_allocator_like<P>::value;
+template <class... Policies> struct require_stateless_policies {
+  static_assert((stateless_policy<Policies> && ...),
+                "the typed conversion would default-construct a comparator, hash, equality or "
+                "allocator that holds state (or cannot be default-constructed), state the "
+                "capture does not hold: read elements(), or construct the container with its "
+                "policy objects and call EventValue::into(container)");
+  static constexpr bool value = true;
+};
+} // namespace detail
+
 // The exact code units of a captured wide string (or view of one). The conversion goes by the
 // width of the code units, not by the name of the captured type: a std::wstring captured with
 // 4-byte units converts to std::u32string.
 template <class C, class Allocator>
 struct EventCodec<std::basic_string<C, std::char_traits<C>, Allocator>,
                   std::enable_if_t<detail::wide_string_unit<C>::value>> {
-  static std::basic_string<C, std::char_traits<C>, Allocator> decode(const EventValue &value) {
+  using String = std::basic_string<C, std::char_traits<C>, Allocator>;
+  static void fill(const EventValue &value, String &result) {
     const auto units = value.template wide_string<C>();
-    return std::basic_string<C, std::char_traits<C>, Allocator>(units.begin(), units.end());
+    result.append(units.begin(), units.end());
+  }
+  static String decode(const EventValue &value) {
+    static_assert(detail::require_stateless_policies<Allocator>::value);
+    String result;
+    fill(value, result);
+    return result;
+  }
+};
+
+// A narrow string whose allocator is not std::allocator<char> (as<std::string>() is handled
+// by EventValue itself).
+template <class Allocator>
+struct EventCodec<std::basic_string<char, std::char_traits<char>, Allocator>,
+                  std::enable_if_t<!std::is_same_v<Allocator, std::allocator<char>>>> {
+  using String = std::basic_string<char, std::char_traits<char>, Allocator>;
+  static void fill(const EventValue &value, String &result) {
+    const auto text = value.template as<std::string>();
+    result.append(text.begin(), text.end());
+  }
+  static String decode(const EventValue &value) {
+    static_assert(detail::require_stateless_policies<Allocator>::value);
+    String result;
+    fill(value, result);
+    return result;
   }
 };
 
@@ -921,11 +995,15 @@ template <class... T> struct EventCodec<std::variant<T...>> {
 
 template <class T, class Allocator>
 struct EventCodec<std::vector<T, Allocator>> {
-  static std::vector<T, Allocator> decode(const EventValue &value) {
-    std::vector<T, Allocator> result;
+  static void fill(const EventValue &value, std::vector<T, Allocator> &result) {
     result.reserve(value.elements().size());
     for (const auto &item : value.elements())
       result.push_back(item.template as<T>());
+  }
+  static std::vector<T, Allocator> decode(const EventValue &value) {
+    static_assert(detail::require_stateless_policies<Allocator>::value);
+    std::vector<T, Allocator> result;
+    fill(value, result);
     return result;
   }
 };
@@ -966,67 +1044,93 @@ template <class T> struct EventCodec<std::optional<T>> {
 };
 
 template <class T, class Allocator> struct EventCodec<std::list<T, Allocator>> {
-  static std::list<T, Allocator> decode(const EventValue &value) {
-    std::list<T, Allocator> result;
+  static void fill(const EventValue &value, std::list<T, Allocator> &result) {
     for (const auto &item : value.elements())
       result.push_back(item.template as<T>());
+  }
+  static std::list<T, Allocator> decode(const EventValue &value) {
+    static_assert(detail::require_stateless_policies<Allocator>::value);
+    std::list<T, Allocator> result;
+    fill(value, result);
     return result;
   }
 };
 template <class T, class Allocator>
 struct EventCodec<std::deque<T, Allocator>> {
-  static std::deque<T, Allocator> decode(const EventValue &value) {
-    std::deque<T, Allocator> result;
+  static void fill(const EventValue &value, std::deque<T, Allocator> &result) {
     for (const auto &item : value.elements())
       result.push_back(item.template as<T>());
+  }
+  static std::deque<T, Allocator> decode(const EventValue &value) {
+    static_assert(detail::require_stateless_policies<Allocator>::value);
+    std::deque<T, Allocator> result;
+    fill(value, result);
     return result;
   }
 };
 template <class K, class V, class Compare, class Allocator>
 struct EventCodec<std::map<K, V, Compare, Allocator>> {
-  static std::map<K, V, Compare, Allocator> decode(const EventValue &value) {
-    std::map<K, V, Compare, Allocator> result;
+  static void fill(const EventValue &value, std::map<K, V, Compare, Allocator> &result) {
     for (const auto &item : value.elements())
       if (!result
                .emplace(item.field("key").template as<K>(),
                         item.field("value").template as<V>())
                .second)
         throw std::invalid_argument("duplicate event map key");
+  }
+  static std::map<K, V, Compare, Allocator> decode(const EventValue &value) {
+    static_assert(detail::require_stateless_policies<Compare, Allocator>::value);
+    std::map<K, V, Compare, Allocator> result;
+    fill(value, result);
     return result;
   }
 };
 template <class K, class V, class Hash, class Equal, class Allocator>
 struct EventCodec<std::unordered_map<K, V, Hash, Equal, Allocator>> {
-  static std::unordered_map<K, V, Hash, Equal, Allocator>
-  decode(const EventValue &value) {
-    std::unordered_map<K, V, Hash, Equal, Allocator> result;
+  static void fill(const EventValue &value,
+                   std::unordered_map<K, V, Hash, Equal, Allocator> &result) {
     for (const auto &item : value.elements())
       if (!result
                .emplace(item.field("key").template as<K>(),
                         item.field("value").template as<V>())
                .second)
         throw std::invalid_argument("duplicate event map key");
+  }
+  static std::unordered_map<K, V, Hash, Equal, Allocator>
+  decode(const EventValue &value) {
+    static_assert(detail::require_stateless_policies<Hash, Equal, Allocator>::value);
+    std::unordered_map<K, V, Hash, Equal, Allocator> result;
+    fill(value, result);
     return result;
   }
 };
 template <class T, class Compare, class Allocator>
 struct EventCodec<std::set<T, Compare, Allocator>> {
-  static std::set<T, Compare, Allocator> decode(const EventValue &value) {
-    std::set<T, Compare, Allocator> result;
+  static void fill(const EventValue &value, std::set<T, Compare, Allocator> &result) {
     for (const auto &item : value.elements())
       if (!result.insert(item.template as<T>()).second)
         throw std::invalid_argument("duplicate event set member");
+  }
+  static std::set<T, Compare, Allocator> decode(const EventValue &value) {
+    static_assert(detail::require_stateless_policies<Compare, Allocator>::value);
+    std::set<T, Compare, Allocator> result;
+    fill(value, result);
     return result;
   }
 };
 template <class T, class Hash, class Equal, class Allocator>
 struct EventCodec<std::unordered_set<T, Hash, Equal, Allocator>> {
-  static std::unordered_set<T, Hash, Equal, Allocator>
-  decode(const EventValue &value) {
-    std::unordered_set<T, Hash, Equal, Allocator> result;
+  static void fill(const EventValue &value,
+                   std::unordered_set<T, Hash, Equal, Allocator> &result) {
     for (const auto &item : value.elements())
       if (!result.insert(item.template as<T>()).second)
         throw std::invalid_argument("duplicate event set member");
+  }
+  static std::unordered_set<T, Hash, Equal, Allocator>
+  decode(const EventValue &value) {
+    static_assert(detail::require_stateless_policies<Hash, Equal, Allocator>::value);
+    std::unordered_set<T, Hash, Equal, Allocator> result;
+    fill(value, result);
     return result;
   }
 };
@@ -1049,6 +1153,16 @@ template <class T> struct EventCodec<std::unique_ptr<T, std::default_delete<T>>>
       return nullptr;
     }
     return std::unique_ptr<T>(new T(found->second.template as<T>()));
+  }
+};
+// A deleter other than std::default_delete has no typed conversion: the copy would own a
+// local object and run the deleter on it, which is code the capture never saw.
+template <class T, class D> struct EventCodec<std::unique_ptr<T, D>> {
+  static std::unique_ptr<T, D> decode(const EventValue &) {
+    static_assert(!std::is_same_v<T, T>,
+                  "a std::unique_ptr with a custom deleter has no typed conversion: its deleter "
+                  "would run on a local copy of the object; read field(\"address\") and "
+                  "field(\"value\") instead");
   }
 };
 template <class T> struct EventCodec<std::shared_ptr<T>> {

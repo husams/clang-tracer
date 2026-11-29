@@ -695,6 +695,8 @@ struct Builder {
   // A payload is copied out once, so it may hold values that a retained state may not:
   // unions, member pointers, std::nullptr_t, long double and wide strings.
   bool payload = false;
+  // The container, string and unique_ptr policies a value may have (SchemaPolicies::any).
+  bool any_policies = false;
   bool recursion = false;
   // A std::basic_string_view is admitted without the snapshot access policy.
   bool borrowed_views = false;
@@ -1014,6 +1016,28 @@ struct Builder {
     return canonical(t);
   }
 
+  // The type that an allocator or a deleter record names `pointer`, looked up in the record
+  // and its bases as std::allocator_traits and std::unique_ptr look it up; null when it
+  // declares none.
+  clang::QualType declared_pointer_type(const clang::CXXRecordDecl *record) {
+    record = record ? record->getDefinition() : nullptr;
+    if (!record)
+      return {};
+    for (const auto *decl : record->decls()) {
+      const auto *type = llvm::dyn_cast<clang::TypeDecl>(decl);
+      if (type && !type->isImplicit() && type->getIdentifier() &&
+          type->getName() == "pointer") {
+        return ast.getTypeDeclType(type);
+      }
+    }
+    for (const auto &base : record->bases()) {
+      const auto found = declared_pointer_type(base.getType()->getAsCXXRecordDecl());
+      if (!found.isNull())
+        return found;
+    }
+    return {};
+  }
+
   // A type as an error text spells it.
   static std::string spelling(clang::QualType type) {
     return type.isNull() ? std::string("?") : without_std_inline_namespace(canonical(type));
@@ -1252,12 +1276,30 @@ struct Builder {
       } else if (tn == "std::weak_ptr") {
         record->fields.push_back(snapshot_scalar("expired", 1, SchemaKind::boolean, 1));
       } else {
-        if (tn == "std::unique_ptr") {
+        if (tn == "std::unique_ptr" && !any_policies) {
           const auto *deleter = spec(arg(s, 1));
           if (template_name(deleter) != "std::default_delete" ||
               !system_default_specialization(deleter) ||
               arg(deleter, 0).getCanonicalType() != arg(s, 0).getCanonicalType()) {
             error = "smart pointer snapshot requires std::default_delete: " + name;
+            return out;
+          }
+        } else if (tn == "std::unique_ptr") {
+          // A captured pointer is read, never released, so no deleter is called and any
+          // deleter is admitted: a class, a reference to one or a function pointer. Only a
+          // deleter that changes the stored pointer type is out, because the capture reads
+          // an ordinary pointer to the owned type.
+          const auto owned = arg(s, 0);
+          const auto *array = ast.getAsArrayType(owned);
+          const auto element = array ? array->getElementType() : owned;
+          const auto deleter = arg(s, 1);
+          const auto stored = declared_pointer_type(
+              deleter.isNull() ? nullptr : deleter.getNonReferenceType()->getAsCXXRecordDecl());
+          if (!stored.isNull() &&
+              stored.getCanonicalType() != ast.getPointerType(element).getCanonicalType()) {
+            error = "std::unique_ptr deleter '" + spelling(deleter) +
+                    "' stores the pointer type '" + spelling(stored) +
+                    "' (only an ordinary pointer to the owned type is captured): " + name;
             return out;
           }
         }
@@ -1361,11 +1403,26 @@ struct Builder {
         return out;
       }
       const auto *allocator = spec(arg(s, 2));
-      if (!allocator || template_name(allocator) != "std::allocator" ||
-          !system_default_specialization(allocator)) {
+      if (!any_policies && (!allocator || template_name(allocator) != "std::allocator" ||
+                       !system_default_specialization(allocator))) {
         error = "unsupported string allocator '" + spelling(arg(s, 2)) +
                 "' (only std::allocator is captured): " + name;
         return out;
+      }
+      // A captured string is only read, so the allocator is never called and any allocator
+      // is admitted. The characters are read through an ordinary pointer, though.
+      if (any_policies) {
+        // The allocator need not be a class template specialization: take its record from
+        // the type argument.
+        const auto allocator_type = arg(s, 2);
+        const auto stored = declared_pointer_type(
+            allocator_type.isNull() ? nullptr : allocator_type->getAsCXXRecordDecl());
+        if (!stored.isNull() && !stored.getCanonicalType()->isPointerType()) {
+          error = "unsupported string allocator '" + spelling(arg(s, 2)) +
+                  "': it stores the pointer type '" + spelling(stored) +
+                  "', and the characters are read only through an ordinary pointer: " + name;
+          return out;
+        }
       }
       return string_field(std::move(out), character, false, name);
     }
@@ -1380,8 +1437,8 @@ struct Builder {
       }
       if (tn == "std::array" || tn == "std::vector" || tn == "std::deque" ||
           tn == "std::list" || tn == "std::set" || tn == "std::unordered_set") {
-        // Only the standard default allocator/comparator/hash/equality forms
-        // are admitted.
+        // A retained state admits only the standard default allocator, comparator, hash and
+        // equality. A captured value is only iterated: no policy is called, so any is admitted.
         const unsigned expected =
             tn == "std::array"
                 ? 2
@@ -1390,7 +1447,7 @@ struct Builder {
           error = "unsupported standard container specialization: " + name;
           return out;
         }
-        if (tn != "std::array") {
+        if (tn != "std::array" && !any_policies) {
           const auto allocator =
               spec(s->getTemplateArgs()[expected - 1].getAsType());
           if (!allocator || template_name(allocator) != "std::allocator" ||
@@ -1410,10 +1467,10 @@ struct Builder {
                  arg(specialization, 0).getCanonicalType() ==
                      a.getCanonicalType();
         };
-        if ((tn == "std::set" && !default_unary(1, "std::less")) ||
-            (tn == "std::unordered_set" &&
-             (!default_unary(1, "std::hash") ||
-              !default_unary(2, "std::equal_to")))) {
+        if (!any_policies &&
+            ((tn == "std::set" && !default_unary(1, "std::less")) ||
+             (tn == "std::unordered_set" &&
+              (!default_unary(1, "std::hash") || !default_unary(2, "std::equal_to"))))) {
           error =
               "unsupported comparator/hash/equality specialization: " + name;
           return out;
@@ -1435,7 +1492,7 @@ struct Builder {
           return out;
         }
         // The hash of a standard string is the standard one.
-        if (tn == "std::unordered_set" && element.kind == SchemaKind::message &&
+        if (!any_policies && tn == "std::unordered_set" && element.kind == SchemaKind::message &&
             !wide_string_field(element)) {
           error = "unordered_set custom element hash is unsupported: " + name;
           return out;
@@ -1471,14 +1528,14 @@ struct Builder {
                      a.getCanonicalType().getUnqualifiedType() &&
                  arg(pair, 1).getCanonicalType() == b.getCanonicalType();
         };
-        if (tn == "std::map" &&
+        if (!any_policies && tn == "std::map" &&
             (!default_unary(2, "std::less") || !default_pair_allocator(3))) {
           error = "unsupported map comparator/allocator: " + name;
           return out;
         }
-        if (tn == "std::unordered_map" && (!default_unary(2, "std::hash") ||
-                                           !default_unary(3, "std::equal_to") ||
-                                           !default_pair_allocator(4))) {
+        if (!any_policies && tn == "std::unordered_map" &&
+            (!default_unary(2, "std::hash") || !default_unary(3, "std::equal_to") ||
+             !default_pair_allocator(4))) {
           error = "unsupported map hash/equality/allocator: " + name;
           return out;
         }
@@ -1497,7 +1554,7 @@ struct Builder {
           error = "unsupported non-scalar map key: " + name;
           return out;
         }
-        if (tn == "std::unordered_map" &&
+        if (!any_policies && tn == "std::unordered_map" &&
             key_field.kind == SchemaKind::message) {
           error = "unordered_map custom key hash is unsupported: " + name;
           return out;
@@ -2521,7 +2578,8 @@ CodecSourceResult render_payload_codec_source(clang::ASTContext &ast,
                                               clang::QualType payload,
                                               CodecAccess access_policy, const SnapshotFieldSelection &selection,
                                               SchemaRecursion recursion,
-                                              SchemaBorrowedViews borrowed_views) {
+                                              SchemaBorrowedViews borrowed_views,
+                                              SchemaPolicies policies) {
   CodecSourceResult result;
   const auto type = payload.getCanonicalType().getAsString();
   if (type.empty()) {
@@ -2536,6 +2594,7 @@ CodecSourceResult render_payload_codec_source(clang::ASTContext &ast,
   validator.payload = true;
   validator.recursion = recursion == SchemaRecursion::allow;
   validator.borrowed_views = borrowed_views == SchemaBorrowedViews::allow;
+  validator.any_policies = policies == SchemaPolicies::any;
   validator.selection = &selection;
   (void)validator.describe(payload, "value", 1, 0);
   if (!validator.error.empty()) {
@@ -2765,7 +2824,8 @@ SchemaResult build_payload_schema_impl(clang::ASTContext &ast,
                                        SchemaLimits limits,
                                        CodecAccess access_policy, const SnapshotFieldSelection &selection,
                                        SchemaRecursion recursion,
-                                       SchemaBorrowedViews borrowed_views) {
+                                       SchemaBorrowedViews borrowed_views,
+                                       SchemaPolicies policies) {
   SchemaResult result;
   const auto payload_type = canonical_with_template_arguments(payload);
   if (payload.isNull() || payload_type.empty()) {
@@ -2793,6 +2853,7 @@ SchemaResult build_payload_schema_impl(clang::ASTContext &ast,
   b.payload = true;
   b.recursion = recursion == SchemaRecursion::allow;
   b.borrowed_views = borrowed_views == SchemaBorrowedViews::allow;
+  b.any_policies = policies == SchemaPolicies::any;
   b.selection = &selection;
   auto *file = b.files.add_file();
   file->set_name("state_schema.proto");
@@ -2863,9 +2924,10 @@ SchemaResult build_payload_schema(clang::ASTContext &ast,
                                   StateFamilyKey family, SchemaLimits limits,
                                   CodecAccess access_policy, const SnapshotFieldSelection &selection,
                                   SchemaRecursion recursion,
-                                  SchemaBorrowedViews borrowed_views) {
+                                  SchemaBorrowedViews borrowed_views,
+                                  SchemaPolicies policies) {
   return build_payload_schema_impl(ast, payload, std::move(family), limits,
-                                   access_policy, selection, recursion, borrowed_views);
+                                   access_policy, selection, recursion, borrowed_views, policies);
 }
 
 bool has_standard_value_adapter(clang::QualType type) {

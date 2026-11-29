@@ -5,12 +5,25 @@
 #include <complex>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <limits>
+#include <list>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+#if defined(__has_include)
+#if __has_include(<memory_resource>)
+#include <memory_resource>
+#define REPL_VALUES_HAS_PMR 1
+#endif
+#endif
 
 #include "events.hpp"
 #include "../src/bounded_proto.hpp"
@@ -1076,6 +1089,28 @@ void wide_string_values() {
         (void)EventValue{u16({'a'}).fields(), "demo::Wrapper"}.as<std::u16string>();
       },
       "a record of another type that has the same parts is not a wide string");
+  // A wide string with an allocator of its own is named in full, and reads like the plain ones.
+  const auto allocated = wide("std::basic_string<char16_t, std::char_traits<char16_t>, "
+                              "px::Alloc<char16_t>>",
+                              2, false, {'a', 0xD83D, 0xDE00});
+  require(allocated.is_string() && allocated.text() == "a\xf0\x9f\x98\x80" &&
+              allocated.as<std::u16string>() == std::u16string(u"a\U0001F600") &&
+              allocated.as<std::basic_string<char16_t, std::char_traits<char16_t>,
+                                             std::allocator<char16_t>>>() ==
+                  std::u16string(u"a\U0001F600"),
+          "a wide string with a custom allocator is read like a plain one");
+  require(wide("std::__cxx11::basic_string<char32_t, std::char_traits<char32_t>, px::Alloc<char32_t>>",
+               4, false, {'x'}).is_string() &&
+              wide("std::basic_string<wchar_t, std::char_traits<wchar_t>, px::Alloc<wchar_t>>", 4,
+                   false, {'x'}).is_string(),
+          "the spelled names of the other character types and of the library namespace are read");
+  // Only a wide character type is a wide string: a record with the same parts is not.
+  require(!wide("std::basic_string<char, std::char_traits<char>, px::Alloc<char>>", 2, false, {'a'})
+               .is_string() &&
+              !wide("px::basic_string<char16_t, x>", 2, false, {'a'}).is_string() &&
+              !wide("std::basic_string<char16_t, x", 2, false, {'a'}).is_string() &&
+              !wide("std::vector<std::basic_string<char16_t, x>>", 2, false, {'a'}).is_string(),
+          "a record that is not a string of a wide character type is not a wide string");
   const auto narrowed = what([&] { (void)u16({'a'}).as<std::string>(); });
   require(narrowed.find("wide string") != std::string::npos &&
               narrowed.find("as<std::u16string>()") != std::string::npos &&
@@ -1276,9 +1311,116 @@ void standard_values() {
                 "structural codecs are too eager");
 }
 
+// A container policy that has no state is made from nothing, as before. One that holds state
+// (a function pointer, a seed, a bias), or has no default constructor, is not in the capture,
+// so the elements are read without it and added to a container the caller built (issue #174).
+bool descending(int a, int b) { return a > b; }
+struct BiasedLess {
+  int bias;
+  bool operator()(int a, int b) const { return a + bias < b + bias * 2; }
+};
+struct SeededHash {
+  std::size_t seed;
+  std::size_t operator()(int value) const { return static_cast<std::size_t>(value) ^ seed; }
+};
+template <class T> struct ArenaAllocator {
+  using value_type = T;
+  ArenaAllocator() = default;
+  template <class U> ArenaAllocator(const ArenaAllocator<U> &) {}
+  T *allocate(std::size_t count) { return std::allocator<T>().allocate(count); }
+  void deallocate(T *pointer, std::size_t count) { std::allocator<T>().deallocate(pointer, count); }
+  template <class U> bool operator==(const ArenaAllocator<U> &) const { return true; }
+  template <class U> bool operator!=(const ArenaAllocator<U> &) const { return false; }
+};
+static_assert(detail::stateless_policy<std::less<int>> && detail::stateless_policy<std::hash<int>> &&
+                  detail::stateless_policy<std::allocator<int>> &&
+                  detail::stateless_policy<ArenaAllocator<int>>,
+              "a policy with no state is made from nothing");
+static_assert(!detail::stateless_policy<bool (*)(int, int)> && !detail::stateless_policy<BiasedLess> &&
+                  !detail::stateless_policy<SeededHash> &&
+                  !detail::stateless_policy<const std::less<int> &>,
+              "a policy that holds state, or is not a class, is not");
+
+void container_policy_values() {
+  const auto ints = [](std::initializer_list<int> values) {
+    EventValue::Array items;
+    for (const auto value : values)
+      items.push_back(EventValue{std::int64_t(value)});
+    return EventValue{std::move(items)};
+  };
+  const auto entries = [](std::initializer_list<std::pair<int, int>> values) {
+    EventValue::Array items;
+    for (const auto &[key, value] : values)
+      items.push_back(EventValue{EventValue::Object{{"key", EventValue{std::int64_t(key)}},
+                                                    {"value", EventValue{std::int64_t(value)}}}});
+    return EventValue{std::move(items)};
+  };
+  const auto listed = [](const auto &container) {
+    return std::vector<int>(container.begin(), container.end());
+  };
+  // A policy with no state converts as it always did.
+  require(listed(ints({1, 3, 2}).as<std::set<int, std::greater<int>>>()) == std::vector<int>({3, 2, 1}),
+          "a set with a stateless comparator converts");
+  require(entries({{1, 10}, {2, 20}}).as<std::map<int, int, std::greater<int>>>().begin()->first == 2,
+          "a map with a stateless comparator converts");
+  require(listed(ints({4, 5}).as<std::vector<int, ArenaAllocator<int>>>()) == std::vector<int>({4, 5}),
+          "a vector with a stateless allocator converts");
+  require(ints({7}).as<std::unordered_set<int, std::hash<int>, std::equal_to<int>,
+                                          ArenaAllocator<int>>>().count(7) == 1,
+          "an unordered_set with a stateless allocator converts");
+  using ArenaString = std::basic_string<char, std::char_traits<char>, ArenaAllocator<char>>;
+  require(EventValue{std::string("arena")}.as<ArenaString>() == ArenaString("arena"),
+          "a string with a stateless allocator converts");
+#ifdef REPL_VALUES_HAS_PMR
+  // A polymorphic allocator is not empty, but its default is the one a program's own container
+  // gets, so the typed conversion keeps working for the pmr containers.
+  static_assert(detail::stateless_policy<std::pmr::polymorphic_allocator<int>>,
+                "a polymorphic allocator is made from nothing");
+  require(listed(ints({4, 5}).as<std::pmr::vector<int>>()) == std::vector<int>({4, 5}),
+          "a pmr vector converts");
+#endif
+  // The generic reads need no policy at all.
+  const auto held = entries({{1, 10}, {2, 20}});
+  require(held.elements().size() == 2 && held.at(1).field("key").as<int>() == 2 &&
+              held.at(1).field("value").as<int>() == 20,
+          "the entries of a map are read without its policies");
+
+  // into() fills a container built with its own policy objects.
+  std::set<int, bool (*)(int, int)> ordered(descending);
+  require(&ints({1, 3, 2}).into(ordered) == &ordered &&
+              listed(ordered) == std::vector<int>({3, 2, 1}),
+          "a set with a function-pointer comparator is filled in its own order");
+  std::set<int, BiasedLess> biased(BiasedLess{3});
+  ints({5, 1}).into(biased);
+  require(biased.size() == 2 && biased.key_comp().bias == 3,
+          "a set keeps the stateful comparator it was built with");
+  std::map<int, int, bool (*)(int, int)> by_key(descending);
+  entries({{1, 10}, {2, 20}}).into(by_key);
+  require(by_key.begin()->first == 2 && by_key.at(1) == 10, "a map is filled in its own order");
+  std::unordered_set<int, SeededHash> hashed(8, SeededHash{9});
+  ints({1, 2, 3}).into(hashed);
+  require(hashed.size() == 3 && hashed.hash_function().seed == 9 && hashed.count(2) == 1,
+          "an unordered_set keeps the stateful hash it was built with");
+  std::unordered_map<int, int, SeededHash> hashed_map(8, SeededHash{4});
+  entries({{1, 10}}).into(hashed_map);
+  require(hashed_map.at(1) == 10 && hashed_map.hash_function().seed == 4,
+          "an unordered_map keeps the stateful hash it was built with");
+  std::vector<int, ArenaAllocator<int>> sequence;
+  require(listed(ints({8, 9}).into(sequence)) == std::vector<int>({8, 9}), "a vector is filled");
+  std::list<int> chain;
+  require(listed(ints({6, 7}).into(chain)) == std::vector<int>({6, 7}), "a list is filled");
+  ArenaString text;
+  require(EventValue{std::string("filled")}.into(text) == "filled", "a string is filled");
+  rejects<std::invalid_argument>([&] { ints({1, 1}).into(ordered); },
+                                 "a repeated set member is refused in a container you built");
+  rejects<std::invalid_argument>([&] { entries({{3, 1}, {3, 2}}).into(by_key); },
+                                 "a repeated map key is refused in a container you built");
+}
+
 int main() {
   try {
     standard_values();
+    container_policy_values();
     partial_values();
     native_values();
     callback_error_events();
