@@ -143,12 +143,16 @@ def automatic_phase(session):
     for event in post("pairs"):
         snapshot = event["result"]["snapshot"]
         assert snapshot["cppType"] == "std::vector<std::pair<int, std::basic_string<char>>>", snapshot
-    # A non-default comparator is part of the recovered type: the snapshot refuses to read the
-    # map as if it had the default one instead of silently decoding it wrongly.
+    # A non-default comparator is part of the recovered type, and it is not called: the map is
+    # iterated, so its entries come in the map's own (descending) order.
     for event in post("ordered"):
         snapshot = event["result"]["snapshot"]
         assert snapshot["cppType"] == "std::map<int, int, std::greater<int>>", snapshot
-        assert snapshot["status"] == "UNSUPPORTED" and "comparator" in snapshot["detail"], snapshot
+        # One entry message per element: key (field 1) and value (field 2), signed. A zero is
+        # the default and may be left out of the message.
+        entries = [dict(varints(value)) for field, value in varints(payload(event)) if field == 1]
+        assert [zigzag(e.get(1, 0)) for e in entries] == [2, 1, 0], entries
+        assert [zigzag(e.get(2, 0)) for e in entries] == [4, 1, 0], entries
     sums = post("sum")
     assert all(e["result"]["signedValue"] == "6" for e in sums), sums
     session.detach()

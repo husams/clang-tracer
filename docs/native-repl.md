@@ -2265,7 +2265,8 @@ A `std::wstring`, `std::u16string`, `std::u32string` and a `std::wstring_view`,
 code units exactly as stored: no conversion and no check, so an embedded NUL, an
 unpaired surrogate and a UTF-32 value that is not a character are kept. A view
 is captured as an owned copy of the characters it viewed when the call was made.
-Only the standard traits and allocator are captured. The value is a record of
+Only the standard traits are captured; the allocator can be any (see
+[Container policies](#container-policies)). The value is a record of
 four parts:
 
 | Part | Content |
@@ -2298,6 +2299,98 @@ auto order = e.argument_snapshot(0);
 std::u16string title = order.field("title").as<std::u16string>();
 std::cout << order.field("title").text() << ' ' << order.field("title").field("size").as<int>() << '\n';
 ```
+
+#### Container policies
+
+A standard container, a string and a `std::unique_ptr` are captured whatever
+their policies are: a custom allocator (`std::vector<int, Arena<int>>`), a
+comparator (`std::map<K, V, std::greater<K>>`, `std::less<>`, a function pointer or
+a functor, stateful or not), a hash or equality for `std::unordered_set` and
+`std::unordered_map` (a functor, or your own `std::hash` specialization) and a
+`std::unique_ptr` deleter (a class, a reference to one or a function pointer).
+The capture only reads: it iterates the container, reads the characters of the
+string and the address of the pointer, and never calls a comparator, hash,
+equality, allocator or deleter. The policy type is part of the type the capture
+code is generated for and is otherwise ignored. It is not in the value you read: a
+container member has an empty `cpp_type()` (only `container_role()` says which
+container it is, as for a container with the default policies), and a wide string
+is named `std::u16string`, `std::wstring` or `std::u32string` whatever its
+allocator. The full name shows in `cpp_type()` of a smart pointer member on the
+prepared route (`std::unique_ptr<int, cap::IntDeleter>`) and in the reasons the
+capture gives for a member it refuses. The container itself must still be the standard one: a
+user's explicit specialization of a standard template is refused, as are a map key
+that is not a number, boolean, enum or string, and the other limits above.
+
+Two policies change how the storage is read, so they are refused, with the member
+named:
+
+- `unsupported string allocator 'A': it stores the pointer type 'P', and the
+  characters are read only through an ordinary pointer: text`: the allocator of a
+  string declares a member type `pointer` (itself or in a base) that is not a
+  pointer type, as an allocator for shared memory does. A `std::vector`,
+  `std::deque`, `std::list`, `std::set` or `std::map` with such an allocator is
+  captured, except that the checked read of followed members does not follow a
+  vector whose allocator stores such a pointer.
+- `std::unique_ptr deleter 'D' stores the pointer type 'P' (only an ordinary
+  pointer to the owned type is captured): p`: the deleter declares a member type
+  `pointer` that is not an ordinary pointer to the owned type.
+
+On the prepared route (`%probe prepare`) the package has no access to the code of
+your program, so it declares a policy type from its declarations alone: its member
+types, its call operators, `allocate` and `deallocate`, a `rebind` of the usual
+form, and your own `std::hash`, `std::less` and `std::equal_to` specializations.
+It ends with compile-time checks against the layout that the target's headers give
+each such container, so a package that could not reproduce a policy fails in
+`%probe prepare` instead of reading wrong data. Three policies are refused there,
+naming the type and telling you to inject with `--include` instead:
+
+- an allocator of a container or string whose `pointer` is a class: `cannot prepare
+  standalone type 'A': its 'pointer' type 'P' is not an ordinary pointer and its
+  operations are code of the program, which a prepared package cannot declare:
+  inject with --include instead`;
+- a call operator template whose signature is more than template parameters and
+  plain types (an `auto` result, `decltype`, a conditional `noexcept`, default
+  template arguments): `its call operator template cannot be declared in a
+  prepared package`;
+- an unusual `rebind`: `its rebind member cannot be declared in a prepared
+  package`.
+
+With `--include` (the direct route) the program's own headers are used, and a
+vector with a fancy-pointer allocator is captured. Its elements are read with the
+container's own iterators, which run the inline operators of that pointer type
+(`++`, `-`, `*`) inside the probe; those are code of the program's headers. A
+prepared package refuses such an allocator, as above.
+
+Only a value that a probe captures is read this way. A retained shared state
+(`tracer::shared_state`) and a generic context payload (`init_scope<Scope>(payload)`)
+are copied and decoded back into typed objects inside the target, where the
+policies of the program would run, so they keep accepting only the standard
+allocator, comparator, hash, equality and deleter.
+
+The typed conversion is separate from the capture. `as<std::map<K, V, Compare>>()`
+and the other container conversions default-construct the container, and with it
+the comparator, hash, equality and allocator; the capture holds nothing of them.
+So they compile only for a policy with no state that can be default-constructed
+(`std::less<K>`, `std::greater<K>`, an empty functor, `std::allocator`). For a
+policy that holds state, a function pointer or a policy that has no default
+constructor, the code fails to compile with a message saying so. Read the
+elements instead (`elements()`, or `field("key")` and `field("value")` of each
+entry, which never need the policies), or build the container with its policy
+objects and let the event fill it:
+
+```cpp
+std::set<int, bool (*)(int, int)> ordered(descending);
+event.argument_snapshot(0).field("ids").into(ordered);   // adds the decoded elements
+```
+
+`EventValue::into(container)` adds the decoded elements to a container you
+constructed, using its own policy objects, and returns it; pass an empty one. The
+same holds for a string with a custom allocator and for `%cpp import`: an
+imported record maps a container member only when each of its policies is an
+empty class with a public default constructor, and otherwise the import says which
+policy has state or cannot be default-constructed. A `std::unique_ptr` with a
+custom deleter has no typed conversion, because its deleter would run on a local
+copy of the object; read `field("address")` and `field("value")`.
 
 For a raw pointer to a record with layout metadata, add
 `--snapshot-return-pointee` to `%probe inject`. The built-in observer copies
@@ -2605,7 +2698,9 @@ nested records and record types inside standard containers:
 
 After collecting events, `event.argument_as<application::Order>(0)` constructs a
 local C++ object. Standard strings, vectors, arrays, lists, deques, maps, sets
-and optionals decode recursively without registrations. The header is parsed
+and optionals decode recursively without registrations; a container member whose
+comparator, hash, equality or allocator holds state is not mapped (see
+[Container policies](#container-policies)). The header is parsed
 with the same local compiler options as ordinary C++ input. At startup,
 repeatable `--cpp-arg ARG` remains available; for example
 `clang-tracer-repl --cpp-arg -I/path/to/include --cpp-arg -DAPP_FEATURE=1`.
@@ -2836,20 +2931,21 @@ fields, including nested records and supported STL members. Both capture routes,
 | A raw pointer, a function pointer or a reference | The address it holds. The object it points to is not read. |
 | `std::pair`, `std::tuple` | `first` and `second`; `item_0`, `item_1`, ... |
 | `std::variant` | `index` and the active `alternative_N`. |
-| `std::unique_ptr`, `std::shared_ptr` (default deleter) | `address`, a copy of the owned object in `value`, and `omitted` when the copy was left out. A `std::unique_ptr<T[]>` stores no length, so only its address is captured. |
+| `std::unique_ptr` (with any deleter, see *Container policies*), `std::shared_ptr` | `address`, a copy of the owned object in `value`, and `omitted` when the copy was left out. A `std::unique_ptr<T[]>` stores no length, so only its address is captured. |
 | `std::weak_ptr` | `expired`. |
 | `std::any` | `kind` and the `int`, `bool` or `std::string` it holds, or the name of its type. |
 | `std::string_view` | The characters it refers to. A wide view is captured as a wide string (see *Strings and class/struct values* above). |
 
 Volatile class storage, strings of a character type other than `char`,
-`wchar_t`, `char16_t` and `char32_t`, strings with custom traits or a custom
-allocator, and standard types without a codec (such as `std::mutex` or
+`wchar_t`, `char16_t` and `char32_t`, strings with custom traits or an
+allocator whose pointer is a class, and standard types without a codec (such as `std::mutex` or
 `std::ostringstream`) are unavailable for general automatic record capture. The
 reason names the member:
 `unsupported string character type 'unsigned char' (char, wchar_t, char16_t and
 char32_t are captured): text`, `unsupported string traits 'T' (only
-std::char_traits is captured): text`, `unsupported string allocator 'A' (only
-std::allocator is captured): text`, and for a view
+std::char_traits is captured): text`, `unsupported string allocator 'A': it stores
+the pointer type 'P', and the characters are read only through an ordinary
+pointer: text`, and for a view
 `unsupported string_view traits (only std::char_traits is captured): text`.
 
 Two things still need a prepared package. A method's receiver is captured only

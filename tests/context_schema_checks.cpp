@@ -4,6 +4,8 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -24,6 +26,20 @@
 #include "snapshot_members.hpp"
 
 void verify_context_schema_roundtrip();
+
+namespace {
+// A string whose allocator is its own: a captured map may be keyed by it (issue #174).
+template <class T> struct KeyAllocator {
+  using value_type = T;
+  KeyAllocator() = default;
+  template <class U> KeyAllocator(const KeyAllocator<U> &) {}
+  T *allocate(std::size_t count) { return std::allocator<T>().allocate(count); }
+  void deallocate(T *pointer, std::size_t count) { std::allocator<T>().deallocate(pointer, count); }
+  template <class U> bool operator==(const KeyAllocator<U> &) const { return true; }
+  template <class U> bool operator!=(const KeyAllocator<U> &) const { return false; }
+};
+using AllocatedKey = std::basic_string<char, std::char_traits<char>, KeyAllocator<char>>;
+} // namespace
 
 namespace {
 struct SchemaRecordFinder final
@@ -2095,6 +2111,8 @@ struct ViewList : tracer::shared_state<ViewScope> { std::vector<std::string_view
   user_hash_family.cpp_scope_type = "demo::RequestScope";
   const auto user_hash_schema = build_payload_schema(
       user_hash_ast->getASTContext(), user_hash_type, user_hash_family);
+  // A generic payload is copied and decoded back into typed objects, so a user std::hash
+  // specialization in a -isystem project header is rejected...
   if (user_hash_schema ||
       user_hash_schema.error.find("hash") == std::string::npos ||
       user_hash_schema.error.find("specialization") == std::string::npos) {
@@ -2102,6 +2120,17 @@ struct ViewList : tracer::shared_state<ViewScope> { std::vector<std::string_view
         "user std::hash specialization in a -isystem project header was "
         "admitted or rejected without a hash-specialization diagnostic: " +
         user_hash_schema.error);
+  }
+  // ...and a captured value, which is only read, admits it (issue #174).
+  const auto user_hash_captured = build_payload_schema(
+      user_hash_ast->getASTContext(), user_hash_type, user_hash_family, {},
+      CodecAccess::public_members, {}, SchemaRecursion::reject, SchemaBorrowedViews::reject,
+      SchemaMapKeys::scalar, SchemaPolicies::any);
+  if (!user_hash_captured ||
+      user_hash_captured.record->root->fields[0].kind != SchemaKind::unordered_set) {
+    throw std::runtime_error(
+        "user std::hash specialization in a -isystem project header was rejected for a "
+        "captured value: " + user_hash_captured.error);
   }
   // Without a capture plan a member that the generated codec cannot spell fails the value,
   // so that code generation never produces a codec that does not compile (#182). A standard
@@ -2805,6 +2834,17 @@ struct EqualState : shared_state<Scope> { std::unordered_map<EqualRecord,int> va
       throw std::runtime_error(
           "custom standard-library specialization was accepted: " +
           std::string(name));
+    // A state is decoded into typed objects, so it keeps these restrictions, with their
+    // texts, although a captured payload of the same types is admitted (issue #174).
+    const std::string expected =
+        std::string(name) == "unsupported_schema::AllocatorState"
+            ? "unsupported container allocator: values"
+            : std::string(name) == "unsupported_schema::EqualState"
+                  ? "unsupported map hash/equality/allocator: values"
+                  : "unsupported comparator/hash/equality specialization: values";
+    if (rejected.error != expected)
+      throw std::runtime_error("state restriction text changed for " + std::string(name) +
+                               ": " + rejected.error);
   }
 
   // Values the wire format has no scalar for (issue #181): a payload keeps them in a
@@ -3082,13 +3122,31 @@ struct AllocatorString { std::basic_string<char, std::char_traits<char>, Allocat
 struct AllocatorWideString {
   std::basic_string<char16_t, std::char_traits<char16_t>, Allocator<char16_t>> text;
 };
+struct Allocated {
+  std::basic_string<char, std::char_traits<char>, Allocator<char>> narrow;
+  std::basic_string<char16_t, std::char_traits<char16_t>, Allocator<char16_t>> wide;
+};
 struct TraitsString { std::basic_string<char, Traits<char>> text; };
 struct TraitsWideString { std::basic_string<wchar_t, Traits<wchar_t>> text; };
 struct UnsignedString { std::basic_string<unsigned char> text; };
 struct TraitsView { std::basic_string_view<char, Traits<char>> text; };
 struct TraitsWideView { std::basic_string_view<char16_t, Traits<char16_t>> text; };
 struct UnsignedView { std::basic_string_view<unsigned char> text; };
-struct PartialAllocator { int keep = 1; std::basic_string<char, std::char_traits<char>, Allocator<char>> text; };
+struct PartialTraits { int keep = 1; std::basic_string<char, Traits<char>> text; };
+template <class T> struct FancyPointer {
+  T *raw = nullptr;
+  T &operator*() const { return *raw; }
+};
+template <class T> struct FancyAllocator : std::allocator<T> {
+  using pointer = FancyPointer<T>;
+};
+template <class T> struct DerivedFancyAllocator : FancyAllocator<T> {};
+struct FancyAllocatorString {
+  std::basic_string<char, std::char_traits<char>, FancyAllocator<char>> text;
+};
+struct DerivedFancyAllocatorString {
+  std::basic_string<char, std::char_traits<char>, DerivedFancyAllocator<char>> text;
+};
 }
 )cpp";
   auto wide_ast = clang::tooling::buildASTFromCodeWithArgs(wide_source, arguments,
@@ -3119,12 +3177,14 @@ struct PartialAllocator { int keep = 1; std::basic_string<char, std::char_traits
   };
   const auto wide_build = [&](const char *name, CodecAccess access,
                               SchemaBorrowedViews views = SchemaBorrowedViews::reject,
-                              CapturePlan *plan = nullptr) {
+                              CapturePlan *plan = nullptr,
+                              SchemaPolicies policies = SchemaPolicies::standard) {
     SnapshotFieldSelection selection;
     selection.plan = plan;
     return build_payload_schema(wide_context, wide_type(name),
                                 wide_family(std::string("wide_schema::") + name), {}, access,
-                                selection, SchemaRecursion::reject, views);
+                                selection, SchemaRecursion::reject, views,
+                                SchemaMapKeys::scalar, policies);
   };
   const auto wide_fields = [&](const SchemaResult &built) -> const std::vector<SchemaField> & {
     return built.record->root->fields[0].message->fields;
@@ -3154,10 +3214,12 @@ struct PartialAllocator { int keep = 1; std::basic_string<char, std::char_traits
                  std::string("wrong part of ") + field.name + ": " + part.name);
     }
   };
-  const auto wide_compiles = [&](const char *name, CodecAccess access, SchemaBorrowedViews views) {
+  const auto wide_compiles = [&](const char *name, CodecAccess access, SchemaBorrowedViews views,
+                                 SchemaPolicies policies = SchemaPolicies::standard) {
     SnapshotFieldSelection selection;
     const auto codec = render_payload_codec_source(wide_context, wide_type(name), access,
-                                                   selection, SchemaRecursion::reject, views);
+                                                   selection, SchemaRecursion::reject, views,
+                                                   SchemaMapKeys::scalar, policies);
     wide_check(bool(codec), std::string("codec generation failed for ") + name + ": " +
                                 codec.error);
     auto codec_ast = clang::tooling::buildASTFromCodeWithArgs(
@@ -3167,8 +3229,9 @@ struct PartialAllocator { int keep = 1; std::basic_string<char, std::char_traits
                std::string("generated codec did not compile for ") + name);
   };
   const auto wide_error = [&](const char *name, CodecAccess access,
-                              SchemaBorrowedViews views = SchemaBorrowedViews::allow) {
-    const auto built = wide_build(name, access, views);
+                              SchemaBorrowedViews views = SchemaBorrowedViews::allow,
+                              SchemaPolicies policies = SchemaPolicies::standard) {
+    const auto built = wide_build(name, access, views, nullptr, policies);
     wide_check(!built, std::string(name) + " was accepted");
     return built.error;
   };
@@ -3246,6 +3309,7 @@ struct PartialAllocator { int keep = 1; std::basic_string<char, std::char_traits
                 "unsupported string traits 'wide_schema::Traits<wchar_t>' (only std::char_traits "
                 "is captured): text",
                 "custom wide traits");
+    // A generic payload is copied and decoded, so it keeps the standard allocator.
     wide_expect(wide_error("AllocatorString", access),
                 "unsupported string allocator 'wide_schema::Allocator<char>' (only std::allocator "
                 "is captured): text",
@@ -3254,6 +3318,32 @@ struct PartialAllocator { int keep = 1; std::basic_string<char, std::char_traits
                 "unsupported string allocator 'wide_schema::Allocator<char16_t>' (only "
                 "std::allocator is captured): text",
                 "custom wide allocator");
+    // A captured value is only read, so the allocator is never called and any is captured
+    // (issue #174).
+    const auto any = SchemaPolicies::any;
+    const auto allocator_string = wide_build("AllocatorString", access,
+                                             SchemaBorrowedViews::reject, nullptr, any);
+    wide_check(bool(allocator_string), "custom allocator string rejected: " + allocator_string.error);
+    wide_check(wide_named(wide_fields(allocator_string), "text").kind == SchemaKind::string,
+               "a narrow string with a custom allocator is not a plain string");
+    const auto allocator_wide = wide_build("AllocatorWideString", access,
+                                           SchemaBorrowedViews::reject, nullptr, any);
+    wide_check(bool(allocator_wide), "custom allocator wide string rejected: " +
+                                         allocator_wide.error);
+    wide_form(wide_named(wide_fields(allocator_wide), "text"), "std::u16string");
+    wide_compiles("Allocated", access, SchemaBorrowedViews::reject, any);
+    // An allocator whose pointer is a class: the characters could not be read through it.
+    wide_expect(wide_error("FancyAllocatorString", access, SchemaBorrowedViews::allow, any),
+                "unsupported string allocator 'wide_schema::FancyAllocator<char>': it stores the "
+                "pointer type 'wide_schema::FancyPointer<char>', and the characters are read "
+                "only through an ordinary pointer: text",
+                "a string allocator with a class pointer type");
+    // A pointer declared by a base of the allocator counts, as std::allocator_traits sees it.
+    wide_expect(wide_error("DerivedFancyAllocatorString", access, SchemaBorrowedViews::allow, any),
+                "unsupported string allocator 'wide_schema::DerivedFancyAllocator<char>': it "
+                "stores the pointer type 'wide_schema::FancyPointer<char>', and the characters "
+                "are read only through an ordinary pointer: text",
+                "a string allocator whose base declares a class pointer type");
     wide_expect(wide_error("UnsignedString", access),
                 "unsupported string character type 'unsigned char' (char, wchar_t, char16_t and "
                 "char32_t are captured): text",
@@ -3270,17 +3360,17 @@ struct PartialAllocator { int keep = 1; std::basic_string<char, std::char_traits
                 "an unsigned char view");
     // A capture plan leaves the member out with the same reason and keeps the rest.
     CapturePlan plan;
-    const auto partial = wide_build("PartialAllocator", access, SchemaBorrowedViews::allow, &plan);
-    wide_check(bool(partial), "plan rejected a custom allocator: " + partial.error);
+    const auto partial = wide_build("PartialTraits", access, SchemaBorrowedViews::allow, &plan);
+    wide_check(bool(partial), "plan rejected custom traits: " + partial.error);
     const auto &partial_message = *partial.record->root->fields[0].message;
     wide_check(partial_message.fields.size() == 1 && partial_message.fields[0].name == "keep" &&
                    partial_message.unavailable.size() == 1 &&
                    partial_message.unavailable[0].name == "text" &&
                    partial_message.unavailable[0].number == 2 &&
-                   partial_message.unavailable[0].reason.find("unsupported string allocator") !=
+                   partial_message.unavailable[0].reason.find("unsupported string traits") !=
                        std::string::npos &&
                    partial_message.unavailable[0].reason.find(": text") != std::string::npos,
-               "the member with a custom allocator is not left out with its reason");
+               "the member with custom traits is not left out with its reason");
   }
   // The elements of a snapshot that need its access policy.
   const auto wrapped = wide_build("Wrapped", CodecAccess::snapshot_members);
@@ -3312,6 +3402,367 @@ struct PartialAllocator { int keep = 1; std::basic_string<char, std::char_traits
   wide_check(bool(build_state_schema(wide_context, *wide_record("NarrowState"),
                                      wide_family("wide_schema::NarrowState"))),
              "a narrow string state member is no longer accepted");
+
+  // A captured container is only iterated and a captured string or pointer is only read, so
+  // its allocator, comparator, hash, equality or deleter is never called and any is admitted
+  // (issue #174). A retained state is decoded into typed objects and keeps the standard ones.
+  {
+    const std::string policy_source = R"cpp(
+#include "tracer/context.hpp"
+#include <cstddef>
+#include <deque>
+#include <forward_list>
+#include <functional>
+#include <list>
+#include <map>
+#include <memory>
+#include <queue>
+#include <set>
+#include <stack>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+namespace policy_schema {
+struct Scope {};
+struct Key {
+  int a = 1;
+  int b = 2;
+  bool operator<(const Key &o) const { return a < o.a; }
+  bool operator==(const Key &o) const { return a == o.a; }
+};
+struct KeyHash { std::size_t operator()(const Key &k) const { return k.a * 31u + k.b; } };
+struct KeyLess { bool operator()(const Key &l, const Key &r) const { return l < r; } };
+struct TextHash { std::size_t operator()(const std::string &s) const { return s.size(); } };
+struct NoDefaultLess {
+  explicit NoDefaultLess(int bias) : bias(bias) {}
+  bool operator()(int l, int r) const { return l + bias < r; }
+  int bias;
+};
+struct Key2 {
+  int a = 1;
+  bool operator==(const Key2 &o) const { return a == o.a; }
+};
+}
+namespace std {
+template <> struct hash<policy_schema::Key2> {
+  size_t operator()(const policy_schema::Key2 &k) const noexcept { return k.a; }
+};
+}
+namespace policy_schema {
+template <class T> struct Alloc {
+  using value_type = T;
+  Alloc() = default;
+  template <class U> Alloc(const Alloc<U> &) {}
+  T *allocate(std::size_t n) { return std::allocator<T>().allocate(n); }
+  void deallocate(T *p, std::size_t n) { std::allocator<T>().deallocate(p, n); }
+  template <class U> bool operator==(const Alloc<U> &) const { return true; }
+  template <class U> bool operator!=(const Alloc<U> &) const { return false; }
+};
+struct IntDeleter { void operator()(int *p) const { delete p; } };
+struct NoDefaultDeleter {
+  explicit NoDefaultDeleter(int) {}
+  void operator()(int *p) const { delete p; }
+};
+// What a deleter names `pointer`: the same ordinary pointer, a pointer to another type, or a
+// class (a fancy pointer), declared by the deleter or by a base of it.
+struct SamePointerDeleter {
+  using pointer = int *;
+  void operator()(int *p) const { delete p; }
+};
+struct OtherPointerDeleter {
+  using pointer = long *;
+  void operator()(long *p) const { delete p; }
+};
+// A pointer that is a class, as a shared-memory allocator has.
+template <class T> struct FancyPointer {
+  T *raw = nullptr;
+  FancyPointer() = default;
+  FancyPointer(std::nullptr_t) {}
+  explicit FancyPointer(T *p) : raw(p) {}
+  T &operator*() const { return *raw; }
+  FancyPointer &operator++() { ++raw; return *this; }
+  std::ptrdiff_t operator-(const FancyPointer &o) const { return raw - o.raw; }
+  bool operator==(const FancyPointer &o) const { return raw == o.raw; }
+  bool operator!=(const FancyPointer &o) const { return raw != o.raw; }
+};
+struct ClassPointerDeleter {
+  using pointer = FancyPointer<int>;
+  void operator()(FancyPointer<int>) const {}
+};
+struct DerivedClassPointerDeleter : ClassPointerDeleter {};
+template <class T> struct FancyAllocator : std::allocator<T> {
+  using pointer = FancyPointer<T>;
+};
+// An allocator that is a plain class, not a class template specialization.
+struct CharAllocator {
+  using value_type = char;
+  using pointer = FancyPointer<char>;
+  template <class U> struct rebind { using other = CharAllocator; };
+  pointer allocate(std::size_t);
+  void deallocate(pointer, std::size_t);
+};
+struct PlainAllocatorString {
+  std::basic_string<char, std::char_traits<char>, CharAllocator> m;
+};
+struct SetFnPtr { std::set<int, bool (*)(int, int)> m; };
+struct SetGreater { std::set<int, std::greater<int>> m; };
+struct SetKeyLess { std::set<Key, KeyLess> m; };
+struct SetNoDefault { std::set<int, NoDefaultLess> m; };
+struct MapGreater { std::map<int, int, std::greater<int>> m; };
+struct MapTransparent { std::map<std::string, int, std::less<>> m; };
+struct USetKeyHash { std::unordered_set<Key, KeyHash> m; };
+struct USetUserHash { std::unordered_set<Key2> m; };
+struct USetFnHash { std::unordered_set<int, std::size_t (*)(int)> m; };
+struct UMapTextHash { std::unordered_map<std::string, int, TextHash> m; };
+struct VectorAlloc { std::vector<int, Alloc<int>> m; };
+struct DequeAlloc { std::deque<int, Alloc<int>> m; };
+struct ListAlloc { std::list<int, Alloc<int>> m; };
+struct SetAlloc { std::set<int, std::less<int>, Alloc<int>> m; };
+struct MapAlloc { std::map<int, int, std::less<int>, Alloc<std::pair<const int, int>>> m; };
+struct UMapAlloc {
+  std::unordered_map<int, int, std::hash<int>, std::equal_to<int>,
+                     Alloc<std::pair<const int, int>>> m;
+};
+struct VectorFancyAllocator { std::vector<int, FancyAllocator<int>> m; };
+// The containers of issue #175 take the same policies.
+struct MultisetFnPtr { std::multiset<int, bool (*)(int, int)> m; };
+struct MultimapGreater { std::multimap<int, int, std::greater<int>> m; };
+struct UMultisetKeyHash { std::unordered_multiset<Key, KeyHash> m; };
+struct UMultimapTextHash { std::unordered_multimap<std::string, int, TextHash> m; };
+struct ForwardAlloc { std::forward_list<int, Alloc<int>> m; };
+struct StackAlloc { std::stack<int, std::vector<int, Alloc<int>>> m; };
+struct StringAlloc { std::basic_string<char, std::char_traits<char>, Alloc<char>> m; };
+struct WideStringAlloc {
+  std::basic_string<wchar_t, std::char_traits<wchar_t>, Alloc<wchar_t>> m;
+};
+struct FancyString {
+  std::basic_string<char, std::char_traits<char>, FancyAllocator<char>> m;
+};
+struct UniqueDeleter { std::unique_ptr<int, IntDeleter> m; };
+struct UniqueNoDefault { std::unique_ptr<int, NoDefaultDeleter> m; };
+struct UniqueFnPtr { std::unique_ptr<int, void (*)(int *)> m; };
+struct UniqueRefDeleter { std::unique_ptr<int, IntDeleter &> m; };
+struct UniqueSamePointer { std::unique_ptr<int, SamePointerDeleter> m; };
+struct UniqueOtherPointer { std::unique_ptr<long, OtherPointerDeleter> m; };
+struct UniqueWrongPointer { std::unique_ptr<int, OtherPointerDeleter> m; };
+struct UniqueClassPointer { std::unique_ptr<int, ClassPointerDeleter> m; };
+struct UniqueInheritedPointer { std::unique_ptr<int, DerivedClassPointerDeleter> m; };
+struct AllPolicies {
+  std::set<int, bool (*)(int, int)> set_function;
+  std::set<int, std::greater<int>> set_greater;
+  std::set<Key, KeyLess> set_functor;
+  std::set<int, NoDefaultLess> set_no_default;
+  std::map<int, int, std::greater<int>> map_greater;
+  std::map<std::string, int, std::less<>> map_transparent;
+  std::unordered_set<Key, KeyHash> hash_functor;
+  std::unordered_set<Key2> hash_specialization;
+  std::unordered_set<int, std::size_t (*)(int)> hash_function;
+  std::unordered_map<std::string, int, TextHash> map_hash;
+  std::vector<int, Alloc<int>> vector;
+  std::deque<int, Alloc<int>> deque;
+  std::list<int, Alloc<int>> list;
+  std::set<int, std::less<int>, Alloc<int>> set;
+  std::map<int, int, std::less<int>, Alloc<std::pair<const int, int>>> map;
+  std::unordered_map<int, int, std::hash<int>, std::equal_to<int>,
+                     Alloc<std::pair<const int, int>>> unordered_map;
+  std::vector<int, FancyAllocator<int>> vector_fancy;
+  std::multiset<int, bool (*)(int, int)> multiset_function;
+  std::multimap<int, int, std::greater<int>> multimap_greater;
+  std::unordered_multiset<Key, KeyHash> hash_multiset;
+  std::unordered_multimap<std::string, int, TextHash> hash_multimap;
+  std::forward_list<int, Alloc<int>> forward;
+  std::stack<int, std::vector<int, Alloc<int>>> stack;
+  std::basic_string<char, std::char_traits<char>, Alloc<char>> string;
+  std::basic_string<wchar_t, std::char_traits<wchar_t>, Alloc<wchar_t>> wide_string;
+};
+struct AllPointers {
+  std::unique_ptr<int, IntDeleter> deleter;
+  std::unique_ptr<int, NoDefaultDeleter> no_default;
+  std::unique_ptr<int, void (*)(int *)> function;
+  std::unique_ptr<int, IntDeleter &> reference;
+  std::unique_ptr<int, SamePointerDeleter> same_pointer;
+  std::unique_ptr<long, OtherPointerDeleter> other_pointer;
+};
+struct StateSetFnPtr : tracer::shared_state<Scope> { std::set<int, bool (*)(int, int)> m; };
+}
+)cpp";
+    auto policy_ast = clang::tooling::buildASTFromCodeWithArgs(
+        policy_source, arguments,
+        "policy-schema-fixture.cc");
+    if (!policy_ast || policy_ast->getDiagnostics().hasErrorOccurred())
+      throw std::runtime_error("container policy fixture failed to parse");
+    auto &policy_context = policy_ast->getASTContext();
+    const auto policy_check = [](bool ok, const std::string &what) {
+      if (!ok)
+        throw std::runtime_error("container policy schema: " + what);
+    };
+    const auto policy_record = [&](const char *name) {
+      SchemaRecordFinder finder;
+      finder.name = std::string("policy_schema::") + name;
+      finder.TraverseDecl(policy_context.getTranslationUnitDecl());
+      policy_check(finder.record != nullptr, std::string("fixture record missing: ") + name);
+      return finder.record;
+    };
+    const auto policy_family = [](const std::string &type) {
+      StateFamilyKey key;
+      key.source_lineage_id[0] = 0x74;
+      key.cpp_state_type = type;
+      key.cpp_scope_type = "policy_schema::Scope";
+      return key;
+    };
+    const auto policy_type = [&](const char *name) {
+      return clang::QualType(policy_record(name)->getTypeForDecl(), 0);
+    };
+    const auto policy_build = [&](const char *name, CodecAccess access,
+                                  SchemaPolicies policies = SchemaPolicies::any) {
+      return build_payload_schema(policy_context, policy_type(name),
+                                  policy_family(std::string("policy_schema::") + name), {},
+                                  access, {}, SchemaRecursion::reject, SchemaBorrowedViews::reject,
+                                  SchemaMapKeys::scalar, policies);
+    };
+    const auto policy_member = [&](const SchemaResult &built) -> const SchemaField & {
+      const auto &fields = built.record->root->fields[0].message->fields;
+      policy_check(fields.size() == 1 && fields[0].name == "m", "the member m is missing");
+      return fields[0];
+    };
+    const auto policy_compiles = [&](const char *name, CodecAccess access) {
+      SnapshotFieldSelection selection;
+      const auto codec = render_payload_codec_source(policy_context, policy_type(name), access,
+                                                     selection, SchemaRecursion::reject,
+                                                     SchemaBorrowedViews::reject,
+                                                     SchemaMapKeys::scalar, SchemaPolicies::any);
+      policy_check(bool(codec), std::string("codec generation failed for ") + name + ": " +
+                                    codec.error);
+      auto codec_ast = clang::tooling::buildASTFromCodeWithArgs(
+          "#include \"context_codec.hpp\"\n" + policy_source +
+              codec.source,
+          arguments, "policy-codec-fixture.cc");
+      policy_check(codec_ast && !codec_ast->getDiagnostics().hasErrorOccurred(),
+                   std::string("generated codec did not compile for ") + name);
+    };
+    const auto policy_admitted = [&](const char *name, CodecAccess access, SchemaKind kind) {
+      const auto built = policy_build(name, access);
+      policy_check(bool(built), std::string(name) + " rejected: " + built.error);
+      policy_check(policy_member(built).kind == kind, std::string(name) + " has the wrong kind");
+    };
+    const auto policy_rejected = [&](const char *name, CodecAccess access,
+                                     const std::string &text) {
+      const auto built = policy_build(name, access);
+      policy_check(!built, std::string(name) + " was accepted");
+      policy_check(built.error == text,
+                   std::string(name) + ": expected '" + text + "', got '" + built.error + "'");
+    };
+    for (const auto access : {CodecAccess::public_members, CodecAccess::snapshot_members}) {
+      policy_admitted("SetFnPtr", access, SchemaKind::set);
+      policy_admitted("SetGreater", access, SchemaKind::set);
+      policy_admitted("SetKeyLess", access, SchemaKind::set);
+      policy_admitted("SetNoDefault", access, SchemaKind::set);
+      policy_admitted("MapGreater", access, SchemaKind::map);
+      policy_admitted("MapTransparent", access, SchemaKind::map);
+      policy_admitted("USetKeyHash", access, SchemaKind::unordered_set);
+      policy_admitted("USetUserHash", access, SchemaKind::unordered_set);
+      policy_admitted("USetFnHash", access, SchemaKind::unordered_set);
+      policy_admitted("UMapTextHash", access, SchemaKind::unordered_map);
+      policy_admitted("VectorAlloc", access, SchemaKind::vector);
+      policy_admitted("DequeAlloc", access, SchemaKind::deque);
+      policy_admitted("ListAlloc", access, SchemaKind::list);
+      policy_admitted("SetAlloc", access, SchemaKind::set);
+      policy_admitted("MapAlloc", access, SchemaKind::map);
+      policy_admitted("UMapAlloc", access, SchemaKind::unordered_map);
+      policy_admitted("MultisetFnPtr", access, SchemaKind::multiset);
+      policy_admitted("MultimapGreater", access, SchemaKind::multimap);
+      policy_admitted("UMultisetKeyHash", access, SchemaKind::unordered_multiset);
+      policy_admitted("UMultimapTextHash", access, SchemaKind::unordered_multimap);
+      policy_admitted("ForwardAlloc", access, SchemaKind::forward_list);
+      policy_admitted("StackAlloc", access, SchemaKind::stack);
+      // The storage of a vector is only read in checked mode; the schema admits the vector.
+      policy_admitted("VectorFancyAllocator", access, SchemaKind::vector);
+      policy_admitted("StringAlloc", access, SchemaKind::string);
+      const auto wide = policy_build("WideStringAlloc", access);
+      policy_check(bool(wide), "a wide string with a custom allocator rejected: " + wide.error);
+      policy_check(policy_member(wide).kind == SchemaKind::message &&
+                       policy_member(wide).message->cpp_type == "std::wstring" &&
+                       policy_member(wide).message->fields.size() == 4,
+                   "a wide string with a custom allocator is not the wide record");
+      // One generated codec reads every admitted policy: a codec is a full compile.
+      policy_compiles("AllPolicies", access);
+      policy_rejected(
+          "FancyString", access,
+          "unsupported string allocator 'policy_schema::FancyAllocator<char>': it stores the "
+          "pointer type 'policy_schema::FancyPointer<char>', and the characters are read only through "
+          "an ordinary pointer: m");
+    }
+    policy_rejected(
+        "PlainAllocatorString", CodecAccess::public_members,
+        "unsupported string allocator 'policy_schema::CharAllocator': it stores the pointer type "
+        "'policy_schema::FancyPointer<char>', and the characters are read only through an "
+        "ordinary pointer: m");
+    // A smart pointer is only captured under the snapshot access policy.
+    for (const char *name :
+         {"UniqueDeleter", "UniqueNoDefault", "UniqueFnPtr", "UniqueRefDeleter",
+          "UniqueSamePointer"}) {
+      const auto built = policy_build(name, CodecAccess::snapshot_members);
+      policy_check(bool(built), std::string(name) + " rejected: " + built.error);
+      const auto &member = policy_member(built);
+      policy_check(member.kind == SchemaKind::message && member.message &&
+                       member.message->fields.size() == 4 &&
+                       member.message->fields[0].name == "address" &&
+                       member.message->fields[1].name == "value",
+                   std::string(name) + " is not an address and a value");
+    }
+    policy_compiles("AllPointers", CodecAccess::snapshot_members);
+    policy_admitted("UniqueOtherPointer", CodecAccess::snapshot_members, SchemaKind::message);
+    policy_rejected(
+        "UniqueWrongPointer", CodecAccess::snapshot_members,
+        "std::unique_ptr deleter 'policy_schema::OtherPointerDeleter' stores the pointer type "
+        "'long *' (only an ordinary pointer to the owned type is captured): m");
+    policy_rejected(
+        "UniqueClassPointer", CodecAccess::snapshot_members,
+        "std::unique_ptr deleter 'policy_schema::ClassPointerDeleter' stores the pointer type "
+        "'policy_schema::FancyPointer<int>' (only an ordinary pointer to the owned type is "
+        "captured): m");
+    policy_rejected(
+        "UniqueInheritedPointer", CodecAccess::snapshot_members,
+        "std::unique_ptr deleter 'policy_schema::DerivedClassPointerDeleter' stores the pointer "
+        "type 'policy_schema::FancyPointer<int>' (only an ordinary pointer to the owned type is "
+        "captured): m");
+    // A generic payload is copied and decoded inside the target, where the policies of the
+    // program would run: by default it keeps the standard ones, with the old texts.
+    const auto standard_only = [&](const char *name, CodecAccess access, const std::string &text) {
+      const auto built = policy_build(name, access, SchemaPolicies::standard);
+      policy_check(!built && built.error == text,
+                   std::string(name) + " in a generic payload: '" + built.error + "'");
+    };
+    standard_only("VectorAlloc", CodecAccess::public_members,
+                  "unsupported container allocator: m");
+    standard_only("SetFnPtr", CodecAccess::public_members,
+                  "unsupported comparator/hash/equality specialization: m");
+    standard_only("MapGreater", CodecAccess::public_members,
+                  "unsupported map comparator/allocator: m");
+    standard_only("MultisetFnPtr", CodecAccess::public_members,
+                  "unsupported comparator/hash/equality specialization: m");
+    standard_only("MultimapGreater", CodecAccess::public_members,
+                  "unsupported map comparator/allocator: m");
+    standard_only("ForwardAlloc", CodecAccess::public_members,
+                  "unsupported container allocator: m");
+    standard_only("StackAlloc", CodecAccess::public_members,
+                  "unsupported adaptor container 'std::vector<int, policy_schema::Alloc<int>>': m");
+    standard_only("USetUserHash", CodecAccess::public_members,
+                  "unsupported comparator/hash/equality specialization: m");
+    standard_only("StringAlloc", CodecAccess::public_members,
+                  "unsupported string allocator 'policy_schema::Alloc<char>' (only std::allocator "
+                  "is captured): m");
+    standard_only("UniqueDeleter", CodecAccess::snapshot_members,
+                  "smart pointer snapshot requires std::default_delete: m");
+    // A retained state keeps its restrictions, with their texts.
+    const auto state_policy = build_state_schema(
+        policy_context, *policy_record("StateSetFnPtr"),
+        policy_family("policy_schema::StateSetFnPtr"));
+    policy_check(!state_policy && state_policy.error ==
+                                      "unsupported comparator/hash/equality specialization: m",
+                 "a state with a function-pointer comparator: " + state_policy.error);
+  }
 
   std::array<std::byte, 1024> storage{};
   BoundedProtoWriter writer(storage);
@@ -3345,6 +3796,12 @@ struct PartialAllocator { int keep = 1; std::basic_string<char, std::char_traits
          trunc.field == 2);
   std::map<std::string, std::vector<int>> nested{{"billing", {3, 4}}};
   assert(encode_value(writer, 3, nested, budget));
+  assert(trunc.has_key && trunc.total == 2 && trunc.captured == 1);
+  // A string key with an allocator of its own names the key too, so the cut value keeps a
+  // path the receiver can read.
+  trunc.has_key = false;
+  std::map<AllocatedKey, std::vector<int>> allocated_keys{{AllocatedKey("billing"), {3, 4}}};
+  assert(encode_value(writer, 4, allocated_keys, budget));
   assert(trunc.has_key && trunc.total == 2 && trunc.captured == 1);
   auto wire = writer.finish();
   assert(!wire.empty());
