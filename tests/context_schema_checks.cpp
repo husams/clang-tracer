@@ -2915,11 +2915,14 @@ struct DerivedFancyAllocatorString {
 #include "tracer/context.hpp"
 #include <cstddef>
 #include <deque>
+#include <forward_list>
 #include <functional>
 #include <list>
 #include <map>
 #include <memory>
+#include <queue>
 #include <set>
+#include <stack>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -3026,6 +3029,13 @@ struct UMapAlloc {
                      Alloc<std::pair<const int, int>>> m;
 };
 struct VectorFancyAllocator { std::vector<int, FancyAllocator<int>> m; };
+// The containers of issue #175 take the same policies.
+struct MultisetFnPtr { std::multiset<int, bool (*)(int, int)> m; };
+struct MultimapGreater { std::multimap<int, int, std::greater<int>> m; };
+struct UMultisetKeyHash { std::unordered_multiset<Key, KeyHash> m; };
+struct UMultimapTextHash { std::unordered_multimap<std::string, int, TextHash> m; };
+struct ForwardAlloc { std::forward_list<int, Alloc<int>> m; };
+struct StackAlloc { std::stack<int, std::vector<int, Alloc<int>>> m; };
 struct StringAlloc { std::basic_string<char, std::char_traits<char>, Alloc<char>> m; };
 struct WideStringAlloc {
   std::basic_string<wchar_t, std::char_traits<wchar_t>, Alloc<wchar_t>> m;
@@ -3061,6 +3071,12 @@ struct AllPolicies {
   std::unordered_map<int, int, std::hash<int>, std::equal_to<int>,
                      Alloc<std::pair<const int, int>>> unordered_map;
   std::vector<int, FancyAllocator<int>> vector_fancy;
+  std::multiset<int, bool (*)(int, int)> multiset_function;
+  std::multimap<int, int, std::greater<int>> multimap_greater;
+  std::unordered_multiset<Key, KeyHash> hash_multiset;
+  std::unordered_multimap<std::string, int, TextHash> hash_multimap;
+  std::forward_list<int, Alloc<int>> forward;
+  std::stack<int, std::vector<int, Alloc<int>>> stack;
   std::basic_string<char, std::char_traits<char>, Alloc<char>> string;
   std::basic_string<wchar_t, std::char_traits<wchar_t>, Alloc<wchar_t>> wide_string;
 };
@@ -3158,6 +3174,12 @@ struct StateSetFnPtr : tracer::shared_state<Scope> { std::set<int, bool (*)(int,
       policy_admitted("SetAlloc", access, SchemaKind::set);
       policy_admitted("MapAlloc", access, SchemaKind::map);
       policy_admitted("UMapAlloc", access, SchemaKind::unordered_map);
+      policy_admitted("MultisetFnPtr", access, SchemaKind::multiset);
+      policy_admitted("MultimapGreater", access, SchemaKind::multimap);
+      policy_admitted("UMultisetKeyHash", access, SchemaKind::unordered_multiset);
+      policy_admitted("UMultimapTextHash", access, SchemaKind::unordered_multimap);
+      policy_admitted("ForwardAlloc", access, SchemaKind::forward_list);
+      policy_admitted("StackAlloc", access, SchemaKind::stack);
       // The storage of a vector is only read in checked mode; the schema admits the vector.
       policy_admitted("VectorFancyAllocator", access, SchemaKind::vector);
       policy_admitted("StringAlloc", access, SchemaKind::string);
@@ -3222,6 +3244,14 @@ struct StateSetFnPtr : tracer::shared_state<Scope> { std::set<int, bool (*)(int,
                   "unsupported comparator/hash/equality specialization: m");
     standard_only("MapGreater", CodecAccess::public_members,
                   "unsupported map comparator/allocator: m");
+    standard_only("MultisetFnPtr", CodecAccess::public_members,
+                  "unsupported comparator/hash/equality specialization: m");
+    standard_only("MultimapGreater", CodecAccess::public_members,
+                  "unsupported map comparator/allocator: m");
+    standard_only("ForwardAlloc", CodecAccess::public_members,
+                  "unsupported container allocator: m");
+    standard_only("StackAlloc", CodecAccess::public_members,
+                  "unsupported adaptor container 'std::vector<int, policy_schema::Alloc<int>>': m");
     standard_only("USetUserHash", CodecAccess::public_members,
                   "unsupported comparator/hash/equality specialization: m");
     standard_only("StringAlloc", CodecAccess::public_members,

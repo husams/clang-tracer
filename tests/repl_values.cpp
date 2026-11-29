@@ -5,6 +5,7 @@
 #include <complex>
 #include <cstdint>
 #include <cstdlib>
+#include <forward_list>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -1427,6 +1428,29 @@ void container_policy_values() {
   require(listed(ints({6, 7}).into(chain)) == std::vector<int>({6, 7}), "a list is filled");
   ArenaString text;
   require(EventValue{std::string("filled")}.into(text) == "filled", "a string is filled");
+  // The containers that keep equal keys follow the same rule (issue #175).
+  require(listed(ints({1, 3, 3}).as<std::multiset<int, std::greater<int>>>()) ==
+              std::vector<int>({3, 3, 1}),
+          "a multiset with a stateless comparator converts");
+  std::multiset<int, bool (*)(int, int)> repeated(descending);
+  require(listed(ints({3, 3, 1}).into(repeated)) == std::vector<int>({3, 3, 1}),
+          "a multiset with a function-pointer comparator is filled in its own order");
+  std::multimap<int, int, bool (*)(int, int)> repeated_keys(descending);
+  entries({{2, 20}, {2, 21}, {1, 10}}).into(repeated_keys);
+  require(repeated_keys.size() == 3 && repeated_keys.begin()->second == 20 &&
+              std::next(repeated_keys.begin())->second == 21,
+          "a multimap keeps equal keys in the captured order");
+  std::unordered_multiset<int, SeededHash> hashed_repeats(8, SeededHash{5});
+  ints({4, 4, 5}).into(hashed_repeats);
+  require(hashed_repeats.count(4) == 2 && hashed_repeats.hash_function().seed == 5,
+          "an unordered_multiset keeps the stateful hash it was built with");
+  std::unordered_multimap<int, int, SeededHash> hashed_pairs(8, SeededHash{6});
+  entries({{1, 10}, {1, 11}}).into(hashed_pairs);
+  require(hashed_pairs.count(1) == 2 && hashed_pairs.hash_function().seed == 6,
+          "an unordered_multimap keeps the stateful hash it was built with");
+  std::forward_list<int, ArenaAllocator<int>> forward;
+  require(listed(ints({6, 7, 8}).into(forward)) == std::vector<int>({6, 7, 8}),
+          "a forward_list is filled in the captured order");
   rejects<std::invalid_argument>([&] { ints({1, 1}).into(ordered); },
                                  "a repeated set member is refused in a container you built");
   rejects<std::invalid_argument>([&] { entries({{3, 1}, {3, 2}}).into(by_key); },
