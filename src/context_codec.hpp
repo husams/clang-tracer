@@ -1061,36 +1061,69 @@ struct Codec<std::unordered_set<T, H, E, A>> {
   }
 };
 
+// The keys a capture path names an entry by, so that a receiver finds the entry again: a
+// string, a bool, an integer or an enumeration. Any other key has no such step.
+template <class K>
+inline constexpr bool has_key_selector_v =
+    std::is_same_v<K, std::string> || std::is_integral_v<K> || std::is_enum_v<K>;
+
 template <class K> EncodeBudget::PathStep map_selector(const K &k) noexcept {
   using T = std::remove_cv_t<K>;
+  static_assert(has_key_selector_v<T>, "this map key has no path selector");
   if constexpr (std::is_same_v<T, std::string>)
     return {EncodeBudget::Selector::string_key, 0, 0, false, k};
   else if constexpr (std::is_same_v<T, bool>)
     return {EncodeBudget::Selector::bool_key, 0, 0, k, {}};
-  else if constexpr (std::is_enum_v<T> || std::is_integral_v<T>) {
-    if constexpr (std::is_signed_v<T>)
-      return {EncodeBudget::Selector::signed_key, 0,
-              static_cast<std::int64_t>(k)};
-    else
-      return {EncodeBudget::Selector::unsigned_key,
-              static_cast<std::uint64_t>(k)};
-  } else
-    return {};
+  else if constexpr (std::is_signed_v<T>)
+    return {EncodeBudget::Selector::signed_key, 0, static_cast<std::int64_t>(k)};
+  else
+    return {EncodeBudget::Selector::unsigned_key, static_cast<std::uint64_t>(k)};
 }
+
+// The key of an entry that has no selector, as field 1 of the entry. A container key is one
+// field, as a container inside a container is: a message whose field 1 holds the elements,
+// so an empty key is still there. The path names the key and then the elements, both field 1.
+template <class K>
+bool encode_map_key(BoundedProtoWriter &w, const K &key, EncodeBudget &b) noexcept {
+  if constexpr (IsContainer<K>::value) {
+    if (!b.enter())
+      return false;
+    const auto saved = b.path_size;
+    const bool ok = b.push({EncodeBudget::Selector::field_number, 1}) &&
+                    b.push({EncodeBudget::Selector::field_number, 1}) && w.begin_message(1) &&
+                    Codec<K>::write(w, 1, key, b) && w.end_message();
+    b.pop(saved);
+    b.leave();
+    return ok;
+  } else {
+    return encode_value(w, 1, key, b);
+  }
+}
+
 template <class Map>
 bool encode_map(BoundedProtoWriter &w, std::uint32_t f, const Map &v,
                 EncodeBudget &b) noexcept {
+  using Key = std::remove_cv_t<typename Map::key_type>;
   std::size_t n = 0;
   if (!b.container(f, v.size(), n))
     return false;
   auto i = v.begin();
   for (std::size_t k = 0; k < n; ++k, ++i) {
-    if (!w.begin_message(f) || !encode_value(w, 1, i->first, b))
+    if (!w.begin_message(f))
       return false;
     const auto saved = b.path_size;
-    if (!b.push(map_selector(i->first)))
-      return false;
-    const bool ok = encode_value(w, 2, i->second, b);
+    bool ok = false;
+    if constexpr (has_key_selector_v<Key>) {
+      ok = encode_value(w, 1, i->first, b) && b.push(map_selector(i->first)) &&
+           encode_value(w, 2, i->second, b);
+    } else {
+      // The entry is named by its position in this capture, in iteration order, before the
+      // key is written, so that a cut inside the key or inside the value has a valid path.
+      // It says where the entry is in this event, not which entry it is: another event
+      // can hold the same key at another position (an unordered map may reorder).
+      ok = b.push({EncodeBudget::Selector::list_index, k}) && encode_map_key(w, i->first, b) &&
+           encode_value(w, 2, i->second, b);
+    }
     b.pop(saved);
     if (!ok || !w.end_message())
       return false;
