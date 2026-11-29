@@ -32,6 +32,14 @@
 #include <llvm/TargetParser/Triple.h>
 
 namespace tracer {
+// --snapshot-depth is bounded by the messages the writer nests (the protobuf parser of the REPL
+// reads 100) and by the capture path and the reader, which are sized for it.
+static_assert(kMaxSnapshotDepth == context_engine::max_capture_depth,
+              "the --snapshot-depth maximum is the capture depth of the codec");
+// The reader of a payload (object_snapshot.cpp) refuses one above the largest slice.
+static_assert(max_snapshot_bytes == kMaxSliceBytes,
+              "the storage of a snapshot payload is the largest slice");
+
 namespace {
 std::string literal(const std::string &text) {
   std::ostringstream out;
@@ -441,19 +449,18 @@ ValueSnapshotCode make_code(clang::ASTContext &ast,
       family.cpp_state_type = type.getAsString();
     }
     family.cpp_scope_type = "tracer::EventValueSnapshot";
-    context_engine::SchemaLimits limits;
-    limits.descriptor_bytes = 4096;
-    limits.fields = 128;
-    limits.depth = report_unavailable ? context_engine::max_capture_depth : 16;
-    // A record may contain itself (a tree or list node): the capture is bounded
-    // at run time by the depth, element and byte budgets, not by the type.
+    // The size of a value is bounded when it is captured, by the byte, element and depth
+    // options, not by its type: the schema has no ceiling of its own, and the validation
+    // of the codec uses the same limits as the descriptor. A record may contain itself (a
+    // tree or list node) for the same reason.
+    const auto limits = context_engine::SchemaLimits::value_snapshot();
     entry.schema = context_engine::build_payload_schema(
         ast, type, std::move(family), limits, access, selection,
         context_engine::SchemaRecursion::allow, context_engine::SchemaBorrowedViews::allow,
         context_engine::SchemaMapKeys::any);
     const auto codec = context_engine::render_payload_codec_source(
         ast, type, access, selection, context_engine::SchemaRecursion::allow,
-        context_engine::SchemaBorrowedViews::allow, context_engine::SchemaMapKeys::any);
+        context_engine::SchemaBorrowedViews::allow, context_engine::SchemaMapKeys::any, limits);
     if (!entry.schema)
       entry.error = entry.schema.error;
     else if (!codec)
@@ -1191,7 +1198,13 @@ struct Scope { std::size_t mark = (tracer_snapshot_configure(@ARENA@u, @SLICE@u,
         "constexpr std::size_t snapshot_strings=" + strings + ";\n"
         "constexpr const char* string_budget_detail=\"snapshot exceeds string budget: a string holds more than " + strings + " bytes" +
         (report_unavailable ? ": raise --max-string-bytes" : "") + "\";\n"
-        "constexpr std::size_t snapshot_depth=" + bound(spec.snapshot_max_depth(), 32, context_engine::max_capture_depth) + ";\n"
+        "constexpr std::size_t snapshot_depth=" + bound(spec.snapshot_max_depth(), limits.snapshot_depth, context_engine::max_capture_depth) + ";\n"
+        "constexpr const char* byte_budget_detail=\"snapshot exceeds byte budget: " +
+        std::string(report_unavailable ? "raise --max-snapshot-bytes" : "raise --snapshot-slice (and --snapshot-arena)") + "\";\n"
+        "constexpr const char* traversal_budget_detail=\"snapshot exceeds traversal budget: " +
+        std::string(report_unavailable ? "raise --max-snapshot-bytes" : "raise --snapshot-slice (and --snapshot-arena)") + "\";\n"
+        "constexpr const char* depth_budget_detail=\"snapshot exceeds depth budget: " +
+        std::string(report_unavailable ? "raise --max-depth" : "raise --snapshot-depth") + "\";\n"
         "constexpr std::size_t snapshot_bytes=" + bound(spec.snapshot_max_bytes(), max_snapshot_bytes, max_snapshot_bytes) + ";\n"
         "}\n";
     // The note of a snapshot that left the pointee of a smart pointer out at a
@@ -1205,14 +1218,14 @@ struct Scope { std::size_t mark = (tracer_snapshot_configure(@ARENA@u, @SLICE@u,
                "  case 'b': return \"objects owned by smart pointers did not fit the snapshot and were left out (their pointers say omitted: bytes): raise --max-snapshot-bytes\";\n"
                "  case 'e': return \"objects owned by smart pointers were left out at the element limit (their pointers say omitted: elements): raise --max-elements\";\n"
                "  default: return \"objects owned by smart pointers hold a string above the limit and were left out (their pointers say omitted: string): raise --max-string-bytes\";\n"
-             : "  case 'd': return \"objects owned by smart pointers were left out at the snapshot depth limit (their pointers say omitted: depth)\";\n"
+             : "  case 'd': return \"objects owned by smart pointers were left out at the snapshot depth limit (their pointers say omitted: depth): raise --snapshot-depth\";\n"
                "  case 'b': return \"objects owned by smart pointers did not fit the snapshot payload and were left out (their pointers say omitted: bytes): raise --snapshot-slice or --snapshot-arena\";\n"
                "  case 'e': return \"objects owned by smart pointers were left out at the snapshot element limit (their pointers say omitted: elements)\";\n"
                "  default: return \"objects owned by smart pointers hold a string above the snapshot string limit and were left out (their pointers say omitted: string)\";\n") +
         "  }\n}\n"
         "inline const char* member_pointee_cut_note(const char* reason) noexcept {\n"
         "  switch(reason[0]){\n"
-        "  case 'd': return \"objects owned by smart pointers were left out at the snapshot depth limit (their pointers say omitted: depth)\";\n"
+        "  case 'd': return \"objects owned by smart pointers were left out at the snapshot depth limit (their pointers say omitted: depth): raise --snapshot-depth\";\n"
         "  case 'b': return \"objects owned by smart pointers did not fit the snapshot payload and were left out (their pointers say omitted: bytes): raise --snapshot-slice or --snapshot-arena\";\n"
         "  case 'e': return \"objects owned by smart pointers were left out at the element limit (their pointers say omitted: elements): raise --vector-elements\";\n"
         "  default: return \"objects owned by smart pointers hold a string above the limit and were left out (their pointers say omitted: string): raise --string-bytes\";\n"
@@ -1227,8 +1240,9 @@ template<class T> void encode(tracer::ValueSnapshot& snapshot, const T& value) n
   limits.bytes=capacity; limits.string_bytes=snapshot_strings;
   limits.depth=snapshot_depth; limits.items=snapshot_items; limits.item_cap=snapshot_items;
 )";
-    if (report_unavailable)
-      code.declarations += "  limits.visits=std::max(limits.visits,capacity);\n";
+    // The traversal budget follows the bytes, which are an option, so a wide value runs out
+    // of bytes before it runs out of visits.
+    code.declarations += "  limits.visits=std::max(limits.visits,capacity);\n";
     code.declarations += R"(
   tracer::context_engine::BoundedProtoWriter writer({storage,capacity},limits);
   tracer::context_engine::EncodeBudget budget;
@@ -1238,7 +1252,9 @@ template<class T> void encode(tracer::ValueSnapshot& snapshot, const T& value) n
   budget.pointer_graph=&pointer_graph;
 )";
     if (report_unavailable)
-      code.declarations += "  budget.item_cap=snapshot_items; budget.limits=limits;\n";
+      code.declarations += "  budget.item_cap=snapshot_items;\n";
+    // The depth and traversal budgets of the codec are the writer's.
+    code.declarations += "  budget.limits=limits;\n";
     code.declarations += R"(
   const bool ok=tracer::context_engine::encode_root(writer,value,budget);
   auto bytes=writer.finish();
@@ -1251,13 +1267,17 @@ template<class T> void encode(tracer::ValueSnapshot& snapshot, const T& value) n
     snapshot.status=tracer::ValueSnapshot::LimitExceeded;
     using Status=tracer::context_engine::CaptureStatus;
     switch(writer.status()){
-    case Status::bytes_exceeded: snapshot.detail="snapshot exceeds byte budget"; break;
+    case Status::bytes_exceeded: snapshot.detail=byte_budget_detail; break;
     case Status::items_exceeded: snapshot.detail="snapshot exceeds element budget"; break;
     case Status::string_exceeded: snapshot.detail=string_budget_detail; break;
-    case Status::depth_exceeded: snapshot.detail="snapshot exceeds depth budget"; break;
-    case Status::visits_exceeded: snapshot.detail="snapshot exceeds traversal budget"; break;
+    case Status::depth_exceeded: snapshot.detail=depth_budget_detail; break;
+    case Status::visits_exceeded: snapshot.detail=traversal_budget_detail; break;
     case Status::work_exceeded: snapshot.detail="snapshot exceeds encoding work budget"; break;
-    default: snapshot.detail=budget.failure ? budget.failure : "snapshot exceeds capture budget"; break;
+    default:
+      snapshot.detail=budget.limit_hit==tracer::context_engine::EncodeBudget::Limit::depth ? depth_budget_detail
+          : budget.limit_hit==tracer::context_engine::EncodeBudget::Limit::traversal ? traversal_budget_detail
+          : budget.failure ? budget.failure : "snapshot exceeds capture budget";
+      break;
     }
   }
 }
@@ -1272,11 +1292,11 @@ template<class T> void encode_member(tracer::ValueSnapshot& snapshot, const T& v
   if(capacity == 0){ tracer_snapshot_reset(mark); snapshot.status=tracer::ValueSnapshot::LimitExceeded; snapshot.detail="no snapshot storage was left for a followed member: raise --snapshot-arena or lower --snapshot-reserve"; return; }
   tracer::context_engine::CaptureLimits limits;
   limits.bytes=capacity; limits.string_bytes=string_bytes;
-  limits.items=4*max_items+1024; limits.visits=4*max_items+1024;
+  limits.items=4*max_items+1024; limits.visits=4*max_items+1024; limits.depth=snapshot_depth;
   tracer::context_engine::BoundedProtoWriter writer({storage,capacity},limits);
   tracer::context_engine::EncodeBudget budget; budget.max_items=max_items; budget.item_cap=max_items;
   budget.string_cap=string_bytes;
-  budget.limits.items=limits.items; budget.limits.visits=limits.visits;
+  budget.limits.items=limits.items; budget.limits.visits=limits.visits; budget.limits.depth=limits.depth;
   budget.copy=&tracer_snapshot_copy_bytes; budget.readable=&tracer_snapshot_readable; budget.in_scratch=&tracer_snapshot_is_scratch; budget.max_checks=max_checks;
   tracer::context_engine::EncodeBudget::PointerGraph pointer_graph(limits.items);
   budget.pointer_graph=&pointer_graph;

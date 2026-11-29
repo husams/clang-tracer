@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <functional>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <sstream>
@@ -19,6 +20,7 @@
 #include <clang/AST/Type.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Basic/TargetInfo.h>
+#include <google/protobuf/descriptor.h>
 #include <google/protobuf/descriptor.pb.h>
 #include <llvm/ADT/APFloat.h>
 #include <llvm/ADT/SmallString.h>
@@ -952,6 +954,14 @@ struct Builder {
         error = "bit-field state member unsupported";
         return;
       }
+      // Protobuf keeps 19000 to 19999 for itself, so a record has numbers for 18999 members.
+      if (id >= google::protobuf::FieldDescriptor::kFirstReservedNumber) {
+        error = "record has more members than protobuf field numbers below " +
+                std::to_string(google::protobuf::FieldDescriptor::kFirstReservedNumber) +
+                " allow: " + r->getQualifiedNameAsString();
+        hard_error = true;
+        return;
+      }
       // A member left out keeps its number, so the codec can skip the same one.
       const auto number = id++;
       auto field_name = f->getNameAsString();
@@ -1123,7 +1133,10 @@ struct Builder {
     out.cpp_type = canonical(t);
     out.number = number;
     if (depth > limits.depth) {
-      error = "schema nesting limit exceeded";
+      // The root is level 1 and depth 0, and the scalar at the bottom is a level too.
+      error = snapshot ? "schema nesting limit exceeded: a snapshot carries at most " +
+                             std::to_string(limits.depth + 1) + " nested levels"
+                       : "schema nesting limit exceeded";
       hard_error = true;
       return out;
     }
@@ -2028,16 +2041,13 @@ void hash_length_prefixed(std::uint64_t &hash, std::string_view value) {
 } // namespace
 
 namespace {
-// The receiver refuses more roles than this (context_receiver.cpp).
-constexpr std::size_t kMaxContainerRoles = 8192;
-
 // Container roles are keyed by the path of field numbers from the root. A
 // record that contains itself has no longest path, so its roles are listed
 // once, under the path of its outermost occurrence: the walk stops where it
 // meets a message that is already open on the path, and a reader that meets
 // the message again continues from the path of the open one.
 bool collect_container_roles(const SchemaMessage &root, std::vector<std::string> &roles,
-                             std::string &error) {
+                             std::string &error, std::size_t max_roles) {
   std::unordered_set<std::string> open;
   std::function<void(const SchemaField &, const std::string &)> collect_roles;
   std::function<void(const SchemaMessage &, const std::string &)>
@@ -2090,7 +2100,7 @@ bool collect_container_roles(const SchemaMessage &root, std::vector<std::string>
     }
     if (!role.empty()) {
       roles.push_back(path + "=" + role);
-      if (roles.size() > kMaxContainerRoles) {
+      if (roles.size() > max_roles) {
         error = "container role count exceeds limit";
         return;
       }
@@ -2659,16 +2669,13 @@ CodecSourceResult render_payload_codec_source(clang::ASTContext &ast,
                                               CodecAccess access_policy, const SnapshotFieldSelection &selection,
                                               SchemaRecursion recursion,
                                               SchemaBorrowedViews borrowed_views,
-                                              SchemaMapKeys map_keys) {
+                                              SchemaMapKeys map_keys, SchemaLimits limits) {
   CodecSourceResult result;
   const auto type = payload.getCanonicalType().getAsString();
   if (type.empty()) {
     result.error = "generic payload type has no canonical spelling";
     return result;
   }
-  SchemaLimits limits;
-  if (access_policy == CodecAccess::snapshot_members)
-    limits.depth = max_capture_depth;
   Builder validator{ast, limits};
   validator.snapshot = access_policy == CodecAccess::snapshot_members;
   validator.payload = true;
@@ -2848,7 +2855,7 @@ SchemaResult build_state_schema(clang::ASTContext &ast,
     return result;
   }
   std::vector<std::string> roles;
-  if (!collect_container_roles(*root, roles, result.error))
+  if (!collect_container_roles(*root, roles, result.error, limits.roles))
     return result;
   DescriptorEmitter emitter{*f};
   emitter.emit(*root);
@@ -2856,7 +2863,7 @@ SchemaResult build_state_schema(clang::ASTContext &ast,
   const auto root_full_name = "tracer.generated.state." + root_name;
   std::size_t message_count = 0, field_count = 0;
   for (const auto &file : b.files.file()) {
-    if (b.files.file_size() > static_cast<int>(limits.files)) {
+    if (static_cast<std::size_t>(b.files.file_size()) > limits.files) {
       result.error = "descriptor file limit exceeded";
       return result;
     }
@@ -2950,7 +2957,7 @@ SchemaResult build_payload_schema_impl(clang::ASTContext &ast,
     return result;
   }
   std::vector<std::string> roles;
-  if (!collect_container_roles(*root, roles, result.error))
+  if (!collect_container_roles(*root, roles, result.error, limits.roles))
     return result;
   DescriptorEmitter emitter{*file, b.snapshot};
   emitter.emit(*root);
@@ -2958,7 +2965,7 @@ SchemaResult build_payload_schema_impl(clang::ASTContext &ast,
   const auto root_full = "tracer.generated.state." + root_name;
   std::size_t messages = 0, fields = 0;
   for (const auto &f : b.files.file()) {
-    if (b.files.file_size() > static_cast<int>(limits.files)) {
+    if (static_cast<std::size_t>(b.files.file_size()) > limits.files) {
       result.error = "descriptor file limit exceeded";
       return result;
     }
@@ -2998,6 +3005,18 @@ SchemaResult build_payload_schema_impl(clang::ASTContext &ast,
   return result;
 }
 } // namespace
+
+SchemaLimits SchemaLimits::value_snapshot() {
+  constexpr auto unbounded = std::numeric_limits<std::size_t>::max();
+  SchemaLimits limits;
+  limits.descriptor_bytes = limits.files = limits.messages = limits.fields = unbounded;
+  limits.name_bytes = limits.roles = unbounded;
+  // The schema counts the root value as depth 0 and the capture counts it as level 1, and the
+  // capture limit (max_capture_depth levels) includes the scalar at the bottom: a type the capture
+  // could not hold even at its largest depth is refused when the schema is built.
+  limits.depth = max_capture_depth - 1;
+  return limits;
+}
 
 SchemaResult build_payload_schema(clang::ASTContext &ast,
                                   clang::QualType payload,

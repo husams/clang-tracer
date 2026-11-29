@@ -110,4 +110,40 @@ struct Holder {
   int tail = 0;
 };
 
+// The deepest nesting the capture holds through maps: a chain of maps by value takes three steps
+// of the capture path for two levels of depth (MapChain31: 31 maps, their values, the root and an
+// int are 64 levels).
+struct MapChain0 { int v = 0; };
+struct MapChain1 { std::map<int, MapChain0> m; };
+struct MapChain2 { std::map<int, MapChain1> m; };
+struct MapChain3 { std::map<int, MapChain2> m; };
+struct MapChain4 { std::map<int, MapChain3> m; };
+struct MapChain5 { std::map<int, MapChain4> m; };
+struct MapChain6 { std::map<int, MapChain5> m; };
+struct MapChain7 { std::map<int, MapChain6> m; };
+struct MapChain8 { std::map<int, MapChain7> m; };
+struct MapChain9 { std::map<int, MapChain8> m; };
+struct MapChain10 { std::map<int, MapChain9> m; };
+struct MapChain11 { std::map<int, MapChain10> m; };
+struct MapChain12 { std::map<int, MapChain11> m; };
+struct MapChain13 { std::map<int, MapChain12> m; };
+struct MapChain14 { std::map<int, MapChain13> m; };
+struct MapChain15 { std::map<int, MapChain14> m; };
+struct MapChain16 { std::map<int, MapChain15> m; };
+struct MapChain17 { std::map<int, MapChain16> m; };
+struct MapChain18 { std::map<int, MapChain17> m; };
+struct MapChain19 { std::map<int, MapChain18> m; };
+struct MapChain20 { std::map<int, MapChain19> m; };
+struct MapChain21 { std::map<int, MapChain20> m; };
+struct MapChain22 { std::map<int, MapChain21> m; };
+struct MapChain23 { std::map<int, MapChain22> m; };
+struct MapChain24 { std::map<int, MapChain23> m; };
+struct MapChain25 { std::map<int, MapChain24> m; };
+struct MapChain26 { std::map<int, MapChain25> m; };
+struct MapChain27 { std::map<int, MapChain26> m; };
+struct MapChain28 { std::map<int, MapChain27> m; };
+struct MapChain29 { std::map<int, MapChain28> m; };
+struct MapChain30 { std::map<int, MapChain29> m; };
+struct MapChain31 { std::map<int, MapChain30> m; };
+
 } // namespace recursive_fixture

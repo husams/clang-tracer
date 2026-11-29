@@ -5,6 +5,7 @@
 #include <complex>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -1550,6 +1551,231 @@ void map_key_values() {
           "duplicate singular snapshot field", "an optional key written twice");
 }
 
+
+// A record of any number of fields reads back whole (issue #172): the descriptor of a value
+// snapshot has no size limit of its own, the payload is bounded by the largest snapshot slice, and a
+// snapshot whose schema is missing or damaged is refused, never read as an empty value.
+void wide_record_values() {
+  using FD = google::protobuf::FieldDescriptorProto;
+  const auto varint = [](std::uint64_t v) {
+    std::string out;
+    for (; v >= 0x80; v >>= 7)
+      out.push_back(static_cast<char>(v | 0x80));
+    out.push_back(static_cast<char>(v));
+    return out;
+  };
+  const auto zigzag = [](std::int64_t v) {
+    return (static_cast<std::uint64_t>(v) << 1) ^ static_cast<std::uint64_t>(v >> 63);
+  };
+  const auto body = [&](unsigned field_number, const std::string &bytes) {
+    return varint(field_number << 3 | 2) + varint(bytes.size()) + bytes;
+  };
+  const auto number = [&](unsigned field_number, std::int64_t v) {
+    return varint(field_number << 3) + varint(zigzag(v));
+  };
+  const auto value_at = [](std::size_t i) { return std::int64_t(i * 7) - 1000; };
+  // `count` sint32 fields named by `name`, wrapped in a root record whose field 1 is the value.
+  const auto schema = [&](std::size_t count, const std::function<std::string(std::size_t)> &name) {
+    google::protobuf::FileDescriptorSet files;
+    auto *file = files.add_file();
+    file->set_name("wide_snapshot.proto");
+    file->set_package("repl.wide");
+    file->set_syntax("proto3");
+    auto *wide = file->add_message_type();
+    wide->set_name("Wide");
+    for (std::size_t i = 1; i <= count; ++i) {
+      auto *f = wide->add_field();
+      f->set_name(name(i));
+      f->set_number(static_cast<int>(i));
+      f->set_type(FD::TYPE_SINT32);
+      f->set_label(FD::LABEL_OPTIONAL);
+    }
+    auto *root = file->add_message_type();
+    root->set_name("Root");
+    auto *f = root->add_field();
+    f->set_name("value");
+    f->set_number(1);
+    f->set_type(FD::TYPE_MESSAGE);
+    f->set_label(FD::LABEL_OPTIONAL);
+    f->set_type_name(".repl.wide.Wide");
+    return files.SerializeAsString();
+  };
+  const auto payload_of = [&](std::size_t count) {
+    std::string fields;
+    for (std::size_t i = 1; i <= count; ++i)
+      fields += number(static_cast<unsigned>(i), value_at(i));
+    return body(1, fields);
+  };
+  const google::protobuf::RepeatedPtrField<std::string> none;
+  const auto decode = [&](const std::string &type, const std::string &root,
+                          const std::string &descriptors, const std::string &payload) {
+    return decode_owned_value(type, root, descriptors, payload, none, none, false, true);
+  };
+  // The text of the error a call throws, or empty.
+  const auto thrown = [](auto call) -> std::string {
+    try {
+      call();
+    } catch (const std::exception &error) {
+      return error.what();
+    }
+    return {};
+  };
+  const auto field_name = [](std::size_t i) { return "f" + std::to_string(i); };
+
+  // Descriptors from 4 KiB to far above 64 KiB, every field read back.
+  for (const std::size_t count : {127u, 129u, 300u, 5000u}) {
+    const auto descriptors = schema(count, field_name);
+    const auto value = decode("wide::Wide", "repl.wide.Root", descriptors, payload_of(count));
+    require(value.cpp_type() == "wide::Wide", "the type of a wide record");
+    require(value.fields().size() == count, "a wide record lost fields");
+    for (std::size_t i = 1; i <= count; ++i)
+      require(value.field(field_name(i)).as<std::int64_t>() == value_at(i),
+              "a field of a wide record has the wrong value");
+    if (count == 5000)
+      require(descriptors.size() > 64 * 1024, "the 5000 field descriptor is not above 64 KiB");
+  }
+  // Long names alone take a descriptor past the old 16 KiB.
+  const auto long_name = [](std::size_t i) {
+    return "settlement_instruction_reference_number_with_a_long_tail_" + std::to_string(i);
+  };
+  const auto long_descriptors = schema(400, long_name);
+  require(long_descriptors.size() > 16384, "the long names descriptor is not above 16 KiB");
+  const auto long_value = decode("wide::Wide", "repl.wide.Root", long_descriptors, payload_of(400));
+  require(long_value.field(long_name(1)).as<std::int64_t>() == value_at(1) &&
+              long_value.field(long_name(400)).as<std::int64_t>() == value_at(400),
+          "a record with long names lost a value");
+
+  // The same through an event, as the REPL reads it.
+  {
+    api::TraceEvent event;
+    auto *argument = event.add_arguments();
+    argument->set_type(api::OBJECT);
+    argument->set_unsigned_value(1);
+    auto *captured = argument->mutable_snapshot();
+    captured->set_cpp_type("wide::Wide");
+    captured->set_root_type("repl.wide.Root");
+    captured->set_descriptor_set(schema(5000, field_name));
+    captured->set_payload(payload_of(5000));
+    captured->set_status(clangtracer::context::v1::ValueSnapshot::COMPLETE);
+    EventBuffer buffer(1, 4 * 1024 * 1024);
+    buffer.push(event);
+    const auto value = buffer.snapshot().at(0).argument_snapshot(0);
+    require(value.field("f1").as<std::int64_t>() == value_at(1) &&
+                value.field("f2500").as<std::int64_t>() == value_at(2500) &&
+                value.field("f5000").as<std::int64_t>() == value_at(5000),
+            "a wide record read from an event");
+  }
+
+  // The payload is bounded by the largest slice, and the note names the option.
+  const auto blob_descriptors = [&] {
+    google::protobuf::FileDescriptorSet files;
+    auto *file = files.add_file();
+    file->set_name("blob_snapshot.proto");
+    file->set_package("repl.blob");
+    file->set_syntax("proto3");
+    auto *blob = file->add_message_type();
+    blob->set_name("Blob");
+    auto *text = blob->add_field();
+    text->set_name("text");
+    text->set_number(1);
+    text->set_type(FD::TYPE_STRING);
+    text->set_label(FD::LABEL_OPTIONAL);
+    auto *root = file->add_message_type();
+    root->set_name("Root");
+    auto *f = root->add_field();
+    f->set_name("value");
+    f->set_number(1);
+    f->set_type(FD::TYPE_MESSAGE);
+    f->set_label(FD::LABEL_OPTIONAL);
+    f->set_type_name(".repl.blob.Blob");
+    return files.SerializeAsString();
+  }();
+  const auto blob_payload = [&](std::size_t total) {
+    for (std::size_t length = total > 16 ? total - 16 : 0; length <= total; ++length) {
+      auto payload = body(1, body(1, std::string(length, 'x')));
+      if (payload.size() == total)
+        return payload;
+    }
+    throw std::runtime_error("no blob has the wanted size");
+  };
+  const auto blob = decode("repl::Blob", "repl.blob.Root", blob_descriptors, blob_payload(65536));
+  require(blob.field("text").as<std::string>().size() > 65000, "a payload of the largest slice");
+  const auto too_big =
+      thrown([&] { decode("repl::Blob", "repl.blob.Root", blob_descriptors, blob_payload(65537)); });
+  require(too_big.find("--snapshot-slice") != std::string::npos &&
+              too_big.find("65536") != std::string::npos,
+          "a payload above the slice maximum is refused with the option to raise");
+
+  // A record of 5000 optional members, none of them set, has no bytes in the payload for any of
+  // them and still reads back: the reader counts what a capture can count.
+  {
+    google::protobuf::FileDescriptorSet files;
+    auto *file = files.add_file();
+    file->set_name("optional_snapshot.proto");
+    file->set_package("repl.opt");
+    file->set_syntax("proto3");
+    auto *maybe = file->add_message_type();
+    maybe->set_name("Maybe");
+    auto *held = maybe->add_field();
+    held->set_name("value");
+    held->set_number(1);
+    held->set_type(FD::TYPE_SINT32);
+    held->set_label(FD::LABEL_OPTIONAL);
+    auto *wide = file->add_message_type();
+    wide->set_name("Wide");
+    google::protobuf::RepeatedPtrField<std::string> roles;
+    for (int i = 1; i <= 5000; ++i) {
+      auto *f = wide->add_field();
+      f->set_name("o" + std::to_string(i));
+      f->set_number(i);
+      f->set_type(FD::TYPE_MESSAGE);
+      f->set_label(FD::LABEL_OPTIONAL);
+      f->set_type_name(".repl.opt.Maybe");
+      *roles.Add() = "1." + std::to_string(i) + "=optional";
+    }
+    auto *root = file->add_message_type();
+    root->set_name("Root");
+    auto *f = root->add_field();
+    f->set_name("value");
+    f->set_number(1);
+    f->set_type(FD::TYPE_MESSAGE);
+    f->set_label(FD::LABEL_OPTIONAL);
+    f->set_type_name(".repl.opt.Wide");
+    // Only the member 2500 is set.
+    const auto unset = decode_owned_value("opt::Wide", "repl.opt.Root", files.SerializeAsString(),
+                                          body(1, body(2500, number(1, 7))), roles, none, false, true);
+    require(unset.fields().size() == 5000 && unset.field("o1").is_null() &&
+                unset.field("o5000").is_null() && !unset.field("o2500").is_null() &&
+                unset.field("o2500").as<std::int64_t>() == 7,
+            "a record of unset optional members did not read back");
+  }
+
+  // An absent or damaged schema never reads as an empty or complete value.
+  const auto descriptors = schema(10, field_name);
+  const auto payload = payload_of(10);
+  require(!thrown([&] { decode("", "repl.wide.Root", descriptors, payload); }).empty(),
+          "an empty type was read");
+  require(!thrown([&] { decode("wide::Wide", "", descriptors, payload); }).empty(),
+          "an empty root was read");
+  require(!thrown([&] { decode("wide::Wide", "repl.wide.Root", "", payload); }).empty(),
+          "an empty descriptor was read");
+  require(!thrown([&] { decode("wide::Wide", "repl.wide.Root", "\xff\xff\xff garbage", payload); })
+               .empty(),
+          "a malformed descriptor was read");
+  require(!thrown([&] { decode("wide::Wide", "repl.wide.Root", descriptors.substr(0, 40), payload); })
+               .empty(),
+          "a truncated descriptor was read");
+  require(thrown([&] { decode("wide::Wide", "repl.wide.Missing", descriptors, payload); })
+                  .find("root type not found") != std::string::npos,
+          "a root type missing from the descriptor was read");
+  require(!thrown([&] { decode("wide::Wide", "repl.wide.Root", descriptors, ""); }).empty(),
+          "an empty payload was read as a value");
+  for (const std::size_t keep : {payload.size() - 1, payload.size() / 2, std::size_t{3}})
+    require(!thrown([&] { decode("wide::Wide", "repl.wide.Root", descriptors, payload.substr(0, keep)); })
+                 .empty(),
+            "a truncated payload was read");
+}
+
 int main() {
   try {
     standard_values();
@@ -1561,6 +1787,7 @@ int main() {
     abi_values();
     wide_string_values();
     map_key_values();
+    wide_record_values();
     std::cout << "typed event value checks passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

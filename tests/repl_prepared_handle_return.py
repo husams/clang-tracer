@@ -463,6 +463,8 @@ BAD_LIMITS = (
     (("--snapshot-arena", "off"), "invalid --snapshot-arena: off"),
     (("--snapshot-arena", "1000"), "--snapshot-arena must be between 16384 and 4294967295"),
     (("--checked-reads", "0"), "--checked-reads must be between 1 and 4294967295"),
+    (("--snapshot-depth", "0"), "--snapshot-depth must be between 1 and 64"),
+    (("--snapshot-depth", "65"), "--snapshot-depth must be between 1 and 64"),
 )
 
 

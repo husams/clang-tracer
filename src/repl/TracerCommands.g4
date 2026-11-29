@@ -42,7 +42,7 @@ prepareOption : ('--include' | '--compdb' | '--translation-unit' | '--module' | 
               | extraCompileOption | cwdOption;
 limitOption : ('--follow-depth' | '--follow-members' | '--record-members' | '--nested-depth'
               | '--string-bytes' | '--vector-elements' | '--checked-reads' | '--snapshot-reserve'
-              | '--snapshot-arena' | '--snapshot-slice') (UINT | WORD);
+              | '--snapshot-arena' | '--snapshot-slice' | '--snapshot-depth') (UINT | WORD);
 resolveOption : ('--include' | '--compdb' | '--translation-unit' | '--module' | '--compile-option'
                 | '--std-header' | '--prepared' | '--prepared-mode') value
               | extraCompileOption;

@@ -361,9 +361,14 @@ injecting:
 ```
 
 `TRACER_PREPARE_FOLLOW_DEPTH=5` in the environment does the same as
-`--follow-depth 5`. `native_repl_prepared_handle_return` runs each option in both
-directions (for example `depth_default`, `depth_five`, `string_default`,
-`string_raised`).
+`--follow-depth 5`. A record with many fields is captured whole whatever their
+number; what bounds it is its size in the payload (`--snapshot-slice`,
+`--snapshot-arena`) and, for nested values, `--snapshot-depth`.
+`native_repl_prepared_handle_return` runs each option listed above, except
+`--snapshot-depth`, in both directions (for example `depth_default`,
+`depth_five`, `string_default`, `string_raised`); for `--snapshot-depth` it only
+checks that the prepare tool refuses a value out of range. The accepted
+direction is in `native_repl_capture_wide_records`.
 
 ## Typed method example
 

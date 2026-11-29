@@ -1531,6 +1531,13 @@ struct LayoutReader {
   }
 };
 
+// A record held by value holds its description as two nested protobuf messages (DebugField,
+// DebugInfo), and the parser of the control channel refuses a message nested more than 100 levels
+// (the default of protobuf). A description that deep is not sent at all: the RPC that carries it
+// fails without a reason. 48 records were measured to pass; the bound keeps slack for the messages
+// that wrap the description. A record nested deeper is described as opaque (size and alignment).
+constexpr std::size_t kMaxDescribedRecordNesting = 44;
+
 void describe_layout(DWARFDie record, api::DebugInfo &info, DescribePath &path, bool unnamed) {
   // A class cannot hold itself or a base of itself by value, so a record met again on its own
   // path is malformed debug data. The path ends with this call, also when it throws.
@@ -1541,6 +1548,9 @@ void describe_layout(DWARFDie record, api::DebugInfo &info, DescribePath &path, 
     std::uint64_t offset;
     ~Leave() { path.erase(offset); }
   } leave{path, record.getOffset()};
+  if (path.size() > kMaxDescribedRecordNesting)
+    throw OpaqueLayout("it is nested more than " + std::to_string(kMaxDescribedRecordNesting) +
+                       " records deep, more than the control channel can carry as a description");
   if (number(record, dw::DW_AT_declaration) || !info.record_size()) {
     const auto shown = record_display_name(record);
     throw OpaqueLayout("debug data of this module only declares " +
@@ -3080,7 +3090,7 @@ ResolvedCallable bind_prepared_callable(std::uint32_t pid,
     return scalar(type, result) ||
            (typed && (type == api::BOOL || type == api::POINTER || type == api::OBJECT));
   };
-  if (prepared.ByteSizeLong() > 64 * 1024 || (!pinned && !source_only) ||
+  if ((!pinned && !source_only) ||
       prepared.selector().empty() ||
       prepared.selector().size() > 4096 ||
       prepared.selector().find('\0') != std::string::npos ||

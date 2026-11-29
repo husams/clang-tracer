@@ -27,6 +27,7 @@ struct SnapshotLimits {
   std::uint32_t member_reserve = 8192;  // Arena bytes entry members leave for later roots.
   std::uint32_t arena_bytes = kDefaultArenaBytes;  // Per-thread snapshot storage.
   std::uint32_t slice_bytes = kDefaultSliceBytes;  // Bytes of one snapshot payload.
+  std::uint32_t snapshot_depth = kDefaultSnapshotDepth;  // Nested levels one snapshot payload may hold.
 };
 
 struct LimitSpec {
@@ -45,6 +46,10 @@ struct LimitSpec {
 //                   parser refuses more than 100 levels (see snapshot_runtime_limits.hpp).
 //   snapshot-slice  one payload is a single string field of the event, which the
 //                   event writer bounds at 64 KiB (context_capture.cpp limits.string_bytes).
+//   snapshot-depth  kMaxSnapshotDepth: the writer nests at most that many messages
+//                   (bounded_proto.hpp max_capture_depth), which the protobuf parser
+//                   of the REPL, 100 levels, reads; the capture path and the reader of
+//                   a payload are sized for it (max_capture_path, max_decode_depth).
 //   string-bytes    a C string is carried in one payload, so it follows the slice.
 // The floors of snapshot-arena and snapshot-slice are the built-in sizes: the
 // per-thread storage is shared by every probe of the process and only grows.
@@ -69,6 +74,8 @@ inline constexpr LimitSpec kLimitSpecs[] = {
      "per-thread storage for snapshots; only grows, the largest request of any probe wins"},
     {"snapshot-slice", "TRACER_PREPARE_SNAPSHOT_SLICE", false, kDefaultSliceBytes, kMaxSliceBytes,
      "bytes of one snapshot payload; only grows, the largest request of any probe wins"},
+    {"snapshot-depth", "TRACER_PREPARE_SNAPSHOT_DEPTH", false, 1, kMaxSnapshotDepth,
+     "nested levels (records, containers, smart pointers) one snapshot payload may hold"},
 };
 
 inline const LimitSpec *find_limit(std::string_view name) {
@@ -102,7 +109,8 @@ inline std::uint32_t parse_limit(const LimitSpec &spec, const std::string &text)
   X(record_members, "record-members") X(nested_depth, "nested-depth")                       \
   X(string_bytes, "string-bytes") X(vector_elements, "vector-elements")                     \
   X(checked_reads, "checked-reads") X(member_reserve, "snapshot-reserve")                   \
-  X(arena_bytes, "snapshot-arena") X(slice_bytes, "snapshot-slice")
+  X(arena_bytes, "snapshot-arena") X(slice_bytes, "snapshot-slice")   \
+  X(snapshot_depth, "snapshot-depth")
 
 // Effective limits: defaults, then the prepared package, then the probe.
 inline SnapshotLimits resolve_limits(const clangtracer::v1::SnapshotLimits *prepared,

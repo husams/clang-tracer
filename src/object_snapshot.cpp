@@ -2,6 +2,7 @@
 #include "object_snapshot.hpp"
 #include "tracer/protocol.hpp"
 #include "bounded_proto.hpp"
+#include "snapshot_runtime_limits.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -99,9 +100,20 @@ class SnapshotDecoder {
     const std::string &path() const { return path_; }
   };
   const std::string &payload_;
-  // Every visited value or element takes at least a byte of the payload, which
-  // is itself bounded (--snapshot-slice), so the payload size bounds the work.
-  std::size_t visit_limit() const { return std::max<std::size_t>(16384, payload_.size()); }
+  // A retained state: every visited value or element takes at least a byte of the payload, so the
+  // payload size bounds the work. A value snapshot: a capture visits at most max(16384, its bytes)
+  // values (the traversal budget of the writer, 65536 bytes at most), also those that take no
+  // byte (an unset optional, an empty container), and this reader counts each value once and each
+  // message once more, so twice that is the most a capture can produce.
+  std::size_t visit_limit() const {
+    return context_state_ ? std::max<std::size_t>(16384, payload_.size())
+                          : 2 * std::max<std::size_t>(16384, tracer::kMaxSliceBytes);
+  }
+  // The levels counted here: see max_decode_depth.
+  std::size_t max_depth() const {
+    return context_state_ ? tracer::context_engine::max_capture_depth
+                          : tracer::context_engine::max_decode_depth;
+  }
   bool context_state_;
   static std::uint64_t
   read_integer(google::protobuf::io::CodedInputStream &input,
@@ -237,10 +249,10 @@ class SnapshotDecoder {
   EventValue item(const google::protobuf::Message &message,
                   const Descriptor &field, int index, const std::string &path,
                   unsigned depth) {
-    if (depth > tracer::context_engine::max_capture_depth || ++visited_ > visit_limit())
-      throw std::runtime_error("event snapshot exceeds decoding limits");
     const auto *r = message.GetReflection();
     const bool repeated = index >= 0;
+    if (depth > max_depth() || ++visited_ > visit_limit())
+      throw std::runtime_error("event snapshot exceeds decoding limits");
     switch (field.cpp_type()) {
     case Descriptor::CPPTYPE_BOOL:
       return EventValue{repeated ? r->GetRepeatedBool(message, &field, index)
@@ -413,12 +425,18 @@ EventValue decode_owned_value(
     const google::protobuf::RepeatedPtrField<std::string> &types,
     bool context_state, bool wrapped,
     const google::protobuf::RepeatedPtrField<clangtracer::context::v1::SnapshotUnavailableMember> *unavailable) {
-  const auto descriptor_limit = context_state ? 1024 * 1024 : 16384;
-  const auto payload_limit = context_state ? 256 * 1024 : 65536;
-  if (cpp_type.empty() || root_type.empty() ||
-      descriptors.size() > static_cast<std::size_t>(descriptor_limit) ||
-      payload.size() > static_cast<std::size_t>(payload_limit))
+  if (cpp_type.empty() || root_type.empty())
     throw std::runtime_error("invalid or oversized event snapshot");
+  if (context_state) {
+    if (descriptors.size() > 1024 * 1024 || payload.size() > 256 * 1024)
+      throw std::runtime_error("invalid or oversized event snapshot");
+  } else if (payload.size() > tracer::kMaxSliceBytes) {
+    // The descriptor came inside an event that the transport has already bounded; the
+    // payload is bounded by the slice the capture was allowed to use.
+    throw std::runtime_error("event snapshot payload exceeds the largest snapshot slice of " +
+                             std::to_string(tracer::kMaxSliceBytes) +
+                             " bytes (--snapshot-slice)");
+  }
   google::protobuf::FileDescriptorSet files;
   if (!files.ParseFromString(descriptors) ||
       files.file_size() > 16)
