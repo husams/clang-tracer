@@ -2915,11 +2915,27 @@ and numeric ranges. For classes with constructor-only/const members, specialize
 from your constructor or factory. This custom conversion runs locally.
 
 Automatic target capture uses complete ABI-validated layouts and serializable
-fields, including nested records and supported STL members. Prepared layouts
-can include private and protected fields. Bit-fields, volatile class storage,
-arbitrary raw pointees, strings of a character type other than `char`, `wchar_t`,
-`char16_t` and `char32_t`, strings with custom traits or an allocator whose pointer
-is a class, and standard types without a codec (such as `std::mutex` or
+fields, including nested records and supported STL members. Both capture routes,
+`%probe inject --include header.hpp` and `%probe prepare` followed by
+`%probe inject --prepared`, read a record with the same rules:
+
+| Member | Captured as |
+| --- | --- |
+| A private or protected member, and the members of a private or protected base | Its value, like a public member. |
+| A member whose type is declared private or protected in its class (a nested struct, class template or enumeration) | Its value. A bit-field of an unnamed enumeration is left out. |
+| A bit-field of up to 64 bits (`bool`, integer or enumeration) | Its value. An unnamed bit-field is padding and is skipped. |
+| A built-in array of any dimension | Every element. |
+| A raw pointer, a function pointer or a reference | The address it holds. The object it points to is not read. |
+| `std::pair`, `std::tuple` | `first` and `second`; `item_0`, `item_1`, ... |
+| `std::variant` | `index` and the active `alternative_N`. |
+| `std::unique_ptr` (with any deleter, see *Container policies*), `std::shared_ptr` | `address`, a copy of the owned object in `value`, and `omitted` when the copy was left out. A `std::unique_ptr<T[]>` stores no length, so only its address is captured. |
+| `std::weak_ptr` | `expired`. |
+| `std::any` | `kind` and the `int`, `bool` or `std::string` it holds, or the name of its type. |
+| `std::string_view` | The characters it refers to. A wide view is captured as a wide string (see *Strings and class/struct values* above). |
+
+Volatile class storage, strings of a character type other than `char`,
+`wchar_t`, `char16_t` and `char32_t`, strings with custom traits or an
+allocator whose pointer is a class, and standard types without a codec (such as `std::mutex` or
 `std::ostringstream`) are unavailable for general automatic record capture. The
 reason names the member:
 `unsupported string character type 'unsigned char' (char, wchar_t, char16_t and
@@ -2928,7 +2944,31 @@ std::char_traits is captured): text`, `unsupported string allocator 'A': it stor
 the pointer type 'P', and the characters are read only through an ordinary
 pointer: text`, and for a view
 `unsupported string_view traits (only std::char_traits is captured): text`.
-One such member does not take the other members with it. A record that has
+
+Two things still need a prepared package. A method's receiver is captured only
+on the prepared route. A raw pointer or reference member is followed to the
+object it points to only by the policy a prepared package carries (see
+*Followed-member limits* above); the direct route keeps the address.
+
+On the direct route the record definition comes from the header you pass, so it
+is compared with the target's debug data before it is used. A record whose
+members are all built-in types is compared member by member when the probe is
+resolved, and a difference rejects the probe. A record whose debug data
+describes bases, arrays, nested records or bit-fields is compared member by
+member (name, offset, size and bit-field width) before capture; on a difference
+its snapshot is `UNSUPPORTED` and the detail names the member, for example
+`the header's layout of app::Order does not match the target's debug data:
+member app::Order::total is at bit 64 in the header and at bit 32 in the
+target`. A record the debug data does not describe member by member (it has a
+standard-library member, a pointer to a class, an enumeration or virtual
+functions, or this module's debug data only declares it) is compared by size
+and alignment only.
+
+Capturing private members makes a snapshot larger than its public part. A value
+that no longer fits the payload is a `LIMIT_EXCEEDED` snapshot; raise
+`--snapshot-slice` (and `--snapshot-arena`) on `%probe inject`.
+
+One member that cannot be captured does not take the other members with it. A record that has
 members it cannot capture, and members it can, is captured as a `PARTIAL`
 snapshot: the members that can be captured keep their values and their field
 numbers, and each member that was left out is listed with the reason, in the
@@ -3005,6 +3045,77 @@ sequence), and the key of a disengaged `std::optional` reads as null. `as<std::m
 converts such keys with the codecs of `K`, and the entries keep the order the map iterates in.
 Shared-context state (`State<T>`) and retained context payloads still need a key that is an
 integer, a `bool`, an enumeration or a `std::string`.
+
+Standard containers are captured as repeated values of their elements, as a
+member of a record, inside another container or `std::optional`, and as an
+argument or result. `std::array`, `std::vector`, `std::deque`, `std::list`,
+`std::set`, `std::unordered_set`, `std::map` and `std::unordered_map` were the
+only ones; the containers below are captured the same way. Each field has a
+`container_role()`, which says how its elements are ordered and what a typed
+read gives back:
+
+| Container | `container_role()` | Captured as | Order | Typed read |
+| --- | --- | --- | --- | --- |
+| `std::multimap<K, V>` | `multimap` | Entries `{key, value}`, one for each element. A key that occurs twice has two entries. | Ascending by key; equal keys in the order they are stored. | `as<std::multimap<K, V>>()`; equal keys keep that order. |
+| `std::multiset<T>` | `multiset` | The elements, duplicates included. | Ascending; equal elements adjacent. | `as<std::multiset<T>>()` |
+| `std::unordered_multimap<K, V>` | `unordered_multimap` | Entries, as `multimap`. | The bucket order of the target's library: compare as a multiset. | `as<std::unordered_multimap<K, V>>()` |
+| `std::unordered_multiset<T>` | `unordered_multiset` | The elements, duplicates included. | Bucket order. | `as<std::unordered_multiset<T>>()` |
+| `std::forward_list<T>` | `forward_list` | The elements. | Front to back. | `as<std::forward_list<T>>()` |
+| `std::valarray<T>` | `valarray` | The elements. | Index order. | `as<std::valarray<T>>()` |
+| `std::stack<T, C>` | `stack:deque`, `stack:vector` or `stack:list` | The storage of the adaptor, `C`, as it is stored. | Bottom to top: the last element is `top()`. | `as<std::stack<T, C>>()` |
+| `std::queue<T, C>` | `queue:deque` or `queue:list` | The storage. | Front to back: the first element is `front()` and the last is `back()`. | `as<std::queue<T, C>>()` |
+| `std::priority_queue<T, C, Compare>` | `priority_queue:vector` or `priority_queue:deque` | The storage. | The heap order of the target's comparator: the first element is `top()`. It is neither sorted nor the order the queue pops in. | `as<std::priority_queue<T, C, Compare>>()` restores the storage exactly. |
+
+The keys of a `std::multimap` and a `std::unordered_multimap` follow the rule of
+`std::map` and `std::unordered_map` (above): in a value snapshot any key that is
+captured itself, in a retained context payload an integer, a `bool`, an
+enumeration or a `std::string`. A truncation inside the value of such an entry
+names the entry by its index, not by its key, because two entries can share a
+key. `std::multiset` and `std::multimap` need `std::less` and
+`std::unordered_multiset` and `std::unordered_multimap` need `std::hash` and
+`std::equal_to` of the key, and every container the standard allocator; a
+custom one is left out with the reason, naming the member, as it is for the
+containers that were captured before. A `std::unordered_multiset` of records is
+refused like a `std::unordered_set` of records. An adaptor is captured over a
+`std::deque`, `std::vector` or `std::list` (`std::stack`: any of the three;
+`std::queue`: `std::deque` or `std::list`; `std::priority_queue`:
+`std::vector` or `std::deque`) of its element type with the standard
+allocator; any other container is left out as `unsupported adaptor container
+'C': member`. The adaptor is read through the storage it holds: nothing is
+copied, popped or sorted, and the object is not changed.
+
+The comparator of a `std::priority_queue` is not captured. A queue with any
+comparator is captured, and read generically, but the typed read of one whose
+comparator is not an empty, default-constructible class (a lambda, or a class
+with data members) is refused: the import says `std::priority_queue with a
+stateful comparator has no automatic codec: its comparator state is not
+captured (issue #174)`, and `as<>()` fails to compile with the same text. For a
+comparator that is such a class (`std::less`, `std::greater`, a function
+object without state) `as<>()` checks that the storage is a heap under it and
+throws `event priority_queue is not a heap under the requested comparator`
+otherwise. A value of a multimap or multiset that does not convert names the
+entry: `event multimap entry 3: ...`.
+
+A `std::forward_list` has no size: it is walked once and never counted. A list
+with more elements than the element limit of a snapshot (4096; `--vector-elements`
+for a member followed through a pointer, `--max-elements` for an object watch)
+makes the snapshot `LIMIT_EXCEEDED` with the detail `a std::forward_list holds
+more elements than the element limit (its total is unknown)`; a retained
+context payload that can record a truncation says so with the total `unknown`
+(the maximum `uint64`, `kUnknownTotalItems`) instead of a number. Nothing that
+lost elements is reported `COMPLETE`.
+
+These containers are captured in value snapshots (arguments, results and
+receivers, on both routes) and in generic context payloads. Shared-context state
+(`State<T>`) does not admit them: it is refused with `unsupported shared state
+member m: std::multimap is captured in value snapshots and context payloads
+only`. In a member that is followed through a pointer (checked reads), a
+`std::stack`, `std::queue` or `std::priority_queue` over a `std::vector` and a
+`std::valarray` of such a type are verified before they are read, like a
+`std::vector`; the node-based ones (`std::multimap`, `std::multiset`, the
+unordered ones, `std::forward_list` and an adaptor over a `std::deque` or a
+`std::list`) are not, and a member that holds one is not followed unless the
+object is known to be live, as for the containers that were node based before.
 
 There is a 4-KiB payload limit per value, a 16-KiB thread-local capture arena,
 and bounded schema/item/depth limits. Missing, unsupported, truncated, malformed

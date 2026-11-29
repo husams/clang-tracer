@@ -1,5 +1,6 @@
 #pragma once
 // Record types that contain themselves, for the automatic capture tests.
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -54,6 +55,44 @@ class Hidden : public HiddenBase {
 public:
   explicit Hidden(int v = 0) : v_(v) {}
   int v() const { return v_; }
+};
+
+// Types that only the class can name: the generated capture code reaches them through
+// aliases.
+class Vault {
+  struct Slot {
+    int id = 0;
+    std::string label;
+  };
+  template <class T> struct Boxed {
+    T item;
+    int copies = 0;
+  };
+  enum class Mode : unsigned char { off, slow, fast };
+  enum Level { low, mid, high };
+
+public:
+  Vault() {
+    slot_ = {1, "one"};
+    slots_ = {{2, "two"}, {3, "three"}};
+    boxed_.item = {4, "four"};
+    boxed_.copies = 40;
+    mode_ = Mode::fast;
+    level_ = high;
+    flag_ = true;
+    off_ = false;
+  }
+  int shown = 0;
+
+private:
+  Slot slot_;
+  std::vector<Slot> slots_;
+  Boxed<Slot> boxed_;
+  std::atomic<Mode> gate_{Mode::slow};
+  Mode mode_ : 3;
+  Level level_ : 2;
+  bool flag_ : 1;
+  bool off_ : 1;
 };
 
 // Through containers of containers.

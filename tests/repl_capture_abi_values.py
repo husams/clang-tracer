@@ -126,8 +126,7 @@ struct Containers {
   std::vector<__int128> wide{((__int128)1 << 100) + 5};
   std::vector<Big> enums{Big::large};
 };
-// Members the direct route cannot name or does not capture: private ones, built-in arrays
-// and pointers.
+// Private members, built-in arrays and pointers.
 class Hidden {
   Number n{5};
   __int128 w = 7;
@@ -391,8 +390,6 @@ TYPES = {
     "volatile_member": "VolatileMember", "volatile_class": "VolatileClass",
     "containers": "Containers", "hidden": "Hidden", "volatile_more": "VolatileMore",
 }
-# The direct route reads public members only and has no built-in arrays or pointers (#178).
-PREPARED_ONLY = ("hidden", "volatile_more")
 # Records the REPL maps to local values: `%cpp import` writes their conversions, which
 # Event::argument_as<T>() then uses.
 MAPPED = ("Plain", "LongDouble", "Int128", "BigEnum", "DataPointers", "NullPtr", "VolatileMember")
@@ -449,7 +446,7 @@ def main():
         header, callback = root / "abi.hpp", root / "interceptor.cpp"
         (root / "packages").mkdir(exist_ok=True)
         for route in ("direct", "prepared"):
-            cases = [name for name in TYPES if route == "prepared" or name not in PREPARED_ONLY]
+            cases = list(TYPES)
             script = (f'%cpp import "{header}" '
                       + " ".join(f"--type abi::{name}" for name in MAPPED) + "\n" + PRELUDE)
             for name in cases:

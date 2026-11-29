@@ -138,7 +138,7 @@ void emit_recursive_snapshots(const char *path) {
          "  const char *const *types;\n  std::size_t type_count;\n};\n";
   std::vector<clang::QualType> roots;
   for (const char *name :
-       {"TreeNode", "ListNode", "SharedNode", "Folder", "Hidden", "Grid", "Holder"}) {
+       {"TreeNode", "ListNode", "SharedNode", "Folder", "Hidden", "Grid", "Holder", "Vault"}) {
     Found finder;
     finder.wanted = std::string("recursive_fixture::") + name;
     finder.TraverseDecl(ast->getASTContext().getTranslationUnitDecl());
@@ -332,6 +332,13 @@ int main(int argc, char **argv) {
     if (!texts_alias.alias)
       throw std::runtime_error("generic wide string record alias missing");
     emit_payload("generic_texts", texts_alias.alias->getUnderlyingType(), 0x4a);
+    FoundAlias containers_alias;
+    containers_alias.wanted = "Contained";
+    containers_alias.TraverseDecl(
+        generic_ast->getASTContext().getTranslationUnitDecl());
+    if (!containers_alias.alias)
+      throw std::runtime_error("generic container record alias missing");
+    emit_payload("generic_containers", containers_alias.alias->getUnderlyingType(), 0x4b);
     out << "}\n";
     for (const auto &codec : codecs)
       out << codec << "\n";

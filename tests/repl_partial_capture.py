@@ -4,9 +4,8 @@ A record with a std::mutex or a std::ostringstream member used to be UNSUPPORTED
 which lost the members that are plain data. It is now PARTIAL: the other members are captured
 with their field numbers unchanged, the member left out is listed with the reason (in the event,
 and at install and validate time), reading it throws, and a record that captures nothing stays
-UNSUPPORTED. Both ways of reading the target are covered: the direct route (`--include`, public
-members) and the prepared route (`%probe prepare`, which also reads private members and
-receivers).
+UNSUPPORTED. Both ways of reading the target are covered: the direct route (`--include`) and the
+prepared route (`%probe prepare`, which also snapshots receivers). Both read private members.
 
 The target is compiled here; the checks run inside the REPL through the C++ event API.
 """
@@ -49,7 +48,7 @@ struct Base { std::mutex m; };
 struct Derived : Base { int m = 6; };
 struct Early { int m = 7; };
 struct Late : Early { std::mutex m; };
-// A private member: read by the prepared route only.
+// A private member: captured like a public one.
 class Access {
 public:
   int open = 1;
@@ -321,7 +320,7 @@ CASES = {
              'pc_require(pc_status(t, "result {") == "PARTIAL", "result status " + pc_status(t, "result {")); ',
              ["result (pc::Mutex)", "pc::Mutex::m"], "pc::echo(const pc::Mutex &)"),
 }
-# Only one route can do each of these.
+# Only one route can do this one.
 ANONYMOUS = ("f_anons(", 'const auto s = e.argument_snapshot(0); '
              'pc_require(s.field("g").as<int>() == 9, "g"); '
              'pc_require(s.is_partial() && s.unavailable().size() == 3, "three members left out"); '
@@ -330,16 +329,12 @@ ANONYMOUS = ("f_anons(", 'const auto s = e.argument_snapshot(0); '
              'pc_left_out(s, item.first.c_str(), "unnamed record type"); } ' + PARTIAL,
              ["(anonymous struct #1)", "(anonymous struct #2)", "(anonymous struct #3)"],
              "pc::f_anons(const pc::Anons &)")
-# The private member is a note and a listed member on the direct route, plain data on the other.
-ACCESS_DIRECT = ("f_access(", 'const auto s = e.argument_snapshot(0); '
-                 'pc_require(s.field("open").as<int>() == 1, "open"); '
-                 'pc_left_out(s, "hidden_", "non-public member"); ' + PARTIAL,
-                 ["pc::Access::hidden_"], "pc::f_access(const pc::Access &)")
-ACCESS_PREPARED = ("f_access(", 'const auto s = e.argument_snapshot(0); '
-                   'pc_require(s.field("open").as<int>() == 1 && s.field("hidden_").as<int>() == 2, "both members"); '
-                   'pc_require(!s.is_partial() && s.unavailable().empty() && pc_status(t) == "COMPLETE" && '
-                   '!pc_has(t, "unavailable {"), "nothing is left out"); ',
-                   [], "pc::f_access(const pc::Access &)")
+# A private member is plain data: nothing is left out.
+ACCESS = ("f_access(", 'const auto s = e.argument_snapshot(0); '
+          'pc_require(s.field("open").as<int>() == 1 && s.field("hidden_").as<int>() == 2, "both members"); '
+          'pc_require(!s.is_partial() && s.unavailable().empty() && pc_status(t) == "COMPLETE" && '
+          '!pc_has(t, "unavailable {"), "nothing is left out"); ',
+          [], "pc::f_access(const pc::Access &)")
 # Methods are captured with their receiver on the prepared route only.
 RECEIVER = ("Counter::add(", 'const auto s = e.receiver_snapshot(); pc_require(s.field("total").as<int>() == 40, "total"); '
             'pc_left_out(s, "lock_", "' + MUTEX_WHY + '"); '
@@ -445,12 +440,11 @@ def main():
 
         def route(kind):
             cases = dict(CASES)
+            cases["access"] = ACCESS
             if kind == "prepared":
                 cases["counter"] = RECEIVER
-                cases["access"] = ACCESS_PREPARED
             else:
                 cases["anonymous"] = ANONYMOUS
-                cases["access"] = ACCESS_DIRECT
             script = "%cpp load checks.hpp\n"
             if kind == "prepared":
                 for case, (_, _, _, signature) in cases.items():

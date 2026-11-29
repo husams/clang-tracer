@@ -53,6 +53,61 @@ std::string canonical(clang::QualType t) {
   return t.getCanonicalType().getAsString();
 }
 
+// A bit-field of an enumeration that has neither a name nor a typedef name: no source can
+// spell its type.
+bool unnamed_enumeration(clang::QualType type) {
+  const auto *tag = type.getCanonicalType()->getAsTagDecl();
+  const auto *enumeration = llvm::dyn_cast_or_null<clang::EnumDecl>(tag);
+  return enumeration && !enumeration->getIdentifier() && !enumeration->getTypedefNameForAnonDecl();
+}
+
+bool names_inaccessible_tag(clang::QualType type);
+
+// Whether a tag cannot be named from namespace scope: it, or a class that encloses it, is a
+// private or protected member, or a template argument of one of them is such a tag.
+bool inaccessible_tag(const clang::TagDecl *tag) {
+  for (const clang::Decl *decl = tag; decl;) {
+    auto access = decl->getAccess();
+    if (const auto *special = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(decl)) {
+      access = special->getSpecializedTemplate()->getAccess();
+      for (const auto &argument : special->getTemplateArgs().asArray()) {
+        if (argument.getKind() == clang::TemplateArgument::Type &&
+            names_inaccessible_tag(argument.getAsType()))
+          return true;
+        if (argument.getKind() == clang::TemplateArgument::Pack)
+          for (const auto &element : argument.pack_elements())
+            if (element.getKind() == clang::TemplateArgument::Type &&
+                names_inaccessible_tag(element.getAsType()))
+              return true;
+      }
+    } else if (const auto *named = llvm::dyn_cast<clang::TagDecl>(decl);
+               named && !named->getIdentifier() && named->getTypedefNameForAnonDecl()) {
+      access = named->getTypedefNameForAnonDecl()->getAccess();
+    }
+    if (access == clang::AS_private || access == clang::AS_protected)
+      return true;
+    decl = llvm::dyn_cast<clang::CXXRecordDecl>(decl->getDeclContext());
+  }
+  return false;
+}
+
+// Whether spelling the type needs a tag that is not accessible.
+bool names_inaccessible_tag(clang::QualType type) {
+  type = type.getCanonicalType();
+  while (!type.isNull()) {
+    if (type->isPointerType() || type->isReferenceType())
+      type = type->getPointeeType().getCanonicalType();
+    else if (const auto *array = type->getAsArrayTypeUnsafe())
+      type = array->getElementType().getCanonicalType();
+    else
+      break;
+  }
+  if (type.isNull())
+    return false;
+  const auto *tag = type->getAsTagDecl();
+  return tag && inaccessible_tag(tag);
+}
+
 std::string canonical_with_template_arguments(clang::QualType type) {
   if (type.isNull()) {
     return {};
@@ -416,6 +471,7 @@ struct StandardValue {
   std::string error;
   // The public name of the type, and the spelling generated code names it by.
   std::string name, spelling;
+  const clang::CXXRecordDecl *record = nullptr;
   // The representation of a duration, the duration of a time point, the component of a
   // complex number, the type an atomic loads.
   clang::QualType inner;
@@ -474,6 +530,7 @@ StandardValue standard_value_of(clang::QualType type) {
                : !physical_standard_library_header(ast, record->getLocation())))
     return value;
   value.kind = kind;
+  value.record = record;
   clang::PrintingPolicy policy(ast.getLangOpts());
   policy.SuppressTagKeyword = true;
   const auto unqualified = type.getCanonicalType().getUnqualifiedType();
@@ -619,7 +676,9 @@ StandardValue standard_value_of(clang::QualType type) {
 // The Codec<T> specialization of one standard value type. The body uses the public
 // interface of the type only, through inline members: it calls no code of the target, takes
 // no lock and allocates nothing. The helpers are in context_codec.hpp (standard_value).
-std::string standard_value_codec(const StandardValue &value) {
+// `type_name` is the name generated code gives the type: its spelling, or an alias when a
+// template argument cannot be named from namespace scope.
+std::string standard_value_codec(const StandardValue &value, const std::string &type_name) {
   using Kind = StandardValue::Kind;
   std::string body;
   switch (value.kind) {
@@ -670,8 +729,8 @@ std::string standard_value_codec(const StandardValue &value) {
   case Kind::none:
     return {};
   }
-  return "template <> struct Codec<" + value.spelling + "> {\n"
-         " static bool write(BoundedProtoWriter& w, std::uint32_t f, const " + value.spelling +
+  return "template <> struct Codec<" + type_name + "> {\n"
+         " static bool write(BoundedProtoWriter& w, std::uint32_t f, const " + type_name +
          "& v, [[maybe_unused]] EncodeBudget& b) noexcept {\n  " + body + "\n }\n};\n";
 }
 
@@ -736,6 +795,8 @@ struct Builder {
                                                  ast.getTypeSize(field.getType()));
       if (!width || width > 64)
         return "unsupported snapshot bit-field width: " + name;
+      if (unnamed_enumeration(field.getType()))
+        return "bit-field of an unnamed enumeration cannot be captured: " + name;
     }
     return capture.reject ? capture.reject(field.getType()) : std::string{};
   }
@@ -1076,6 +1137,137 @@ struct Builder {
     text->fields.push_back(snapshot_scalar("size", 4, SchemaKind::unsigned_integer, 64));
     out.kind = SchemaKind::message;
     out.message = std::move(text);
+    return out;
+  }
+
+  // A standard container. A retained state or payload takes only the default allocator,
+  // comparator, hash and equality predicate; a captured value (`any_policies`) takes any.
+  // Fills in `out`, or sets `error`.
+  SchemaField describe_container(const StandardContainer &container,
+                                 const clang::ClassTemplateSpecializationDecl *s,
+                                 SchemaField out, const std::string &name, unsigned depth) {
+    const auto tn = std::string(container.name);
+    const auto a = arg(s, 0), b = arg(s, 1);
+    const bool map = container.shape == ContainerShape::map;
+    if (s->getTemplateArgs().size() != container.arguments) {
+      error = std::string(map ? "unsupported map specialization: "
+                              : "unsupported standard container specialization: ") +
+              name;
+      return out;
+    }
+    const auto template_argument = [&](const clang::ClassTemplateSpecializationDecl *owner,
+                                       int index) {
+      return spec(owner->getTemplateArgs()[static_cast<unsigned>(index)].getAsType());
+    };
+    // std::allocator of `value`.
+    const auto default_allocator = [&](const clang::ClassTemplateSpecializationDecl *owner,
+                                       int index, clang::QualType value) {
+      const auto *allocator = template_argument(owner, index);
+      return allocator && template_name(allocator) == "std::allocator" &&
+             system_default_specialization(allocator) &&
+             arg(allocator, 0).getCanonicalType() == value.getCanonicalType();
+    };
+    // std::allocator of std::pair<const key, value>.
+    const auto default_pair_allocator = [&](int index) {
+      const auto *allocator = template_argument(s, index);
+      if (!allocator || template_name(allocator) != "std::allocator" ||
+          !system_default_specialization(allocator))
+        return false;
+      const auto *pair = spec(arg(allocator, 0));
+      return pair && template_name(pair) == "std::pair" && system_default_specialization(pair) &&
+             pair->getTemplateArgs().size() == 2 && arg(pair, 0).isConstQualified() &&
+             arg(pair, 0).getCanonicalType().getUnqualifiedType() ==
+                 a.getCanonicalType().getUnqualifiedType() &&
+             arg(pair, 1).getCanonicalType() == b.getCanonicalType();
+    };
+    // A std::less, std::hash or std::equal_to of the key or element.
+    const auto default_unary = [&](int index, const char *expected) {
+      const auto *specialization = template_argument(s, index);
+      return specialization && template_name(specialization) == expected &&
+             system_default_specialization(specialization) &&
+             arg(specialization, 0).getCanonicalType() == a.getCanonicalType();
+    };
+    out.kind = container.kind;
+    out.repeated = true;
+    if (container.shape == ContainerShape::adaptor) {
+      // The adaptor is captured as the container it holds, which is its storage as it is.
+      const auto *held = template_argument(s, 1);
+      const auto *held_container = held ? standard_container(template_name(held)) : nullptr;
+      if (!held_container || held_container->shape != ContainerShape::sequence ||
+          !(container.containers & container_bit(held_container->kind)) ||
+          !system_default_specialization(held) ||
+          held->getTemplateArgs().size() != held_container->arguments ||
+          arg(held, 0).getCanonicalType() != a.getCanonicalType() ||
+          (!any_policies && !default_allocator(held, held_container->allocator, a))) {
+        error = "unsupported adaptor container '" + spelling(b) + "': " + name;
+        return out;
+      }
+      out.underlying = held_container->kind;
+      out.value = std::make_shared<SchemaField>(describe(a, name + "[]", 1, depth + 1));
+      return out;
+    }
+    if (map) {
+      const bool ordered = container.hash == StandardContainer::none;
+      if (!any_policies &&
+          (ordered ? (!default_unary(container.comparator, "std::less") ||
+                      !default_pair_allocator(container.allocator))
+                   : (!default_unary(container.hash, "std::hash") ||
+                      !default_unary(container.equal, "std::equal_to") ||
+                      !default_pair_allocator(container.allocator)))) {
+        error = std::string(ordered ? "unsupported map comparator/allocator: "
+                                    : "unsupported map hash/equality/allocator: ") +
+                name;
+        return out;
+      }
+      auto key_field = describe(a, name + "{key}", 1, depth + 1);
+      if (!error.empty())
+        return out;
+      // A retained payload identifies an entry by a scalar key; a value snapshot only
+      // reads the entries back, so it takes any key that can be captured.
+      if (!any_map_key && key_field.kind != SchemaKind::boolean &&
+          key_field.kind != SchemaKind::signed_integer &&
+          key_field.kind != SchemaKind::unsigned_integer &&
+          key_field.kind != SchemaKind::enumeration && key_field.kind != SchemaKind::string) {
+        // A wide string is named as a reader sees it.
+        error = "unsupported map key type '" +
+                (wide_string_field(key_field) ? key_field.message->cpp_type : spelling(a)) +
+                "' (a retained context value keys a map by an integer, bool, enumeration or "
+                "std::string): " + name;
+        return out;
+      }
+      out.key = std::make_shared<SchemaField>(std::move(key_field));
+      out.value = std::make_shared<SchemaField>(describe(b, name + "{value}", 2, depth + 1));
+      return out;
+    }
+    // A retained state admits only the standard default allocator, comparator, hash and
+    // equality. A captured value is only iterated: no policy is called, so any is admitted.
+    if (!any_policies &&
+        ((container.allocator != StandardContainer::none &&
+          !default_allocator(s, container.allocator, a)) ||
+         (container.comparator != StandardContainer::none &&
+          !default_unary(container.comparator, "std::less")) ||
+         (container.hash != StandardContainer::none &&
+          (!default_unary(container.hash, "std::hash") ||
+           !default_unary(container.equal, "std::equal_to"))))) {
+      error = container.allocator != StandardContainer::none &&
+                      !default_allocator(s, container.allocator, a)
+                  ? "unsupported container allocator: " + name
+                  : "unsupported comparator/hash/equality specialization: " + name;
+      return out;
+    }
+    if (container.kind == SchemaKind::array &&
+        s->getTemplateArgs()[1].getKind() == clang::TemplateArgument::Integral)
+      out.fixed_count = s->getTemplateArgs()[1].getAsIntegral().getZExtValue();
+    auto element = describe(a, name + "[]", 1, depth + 1);
+    if (!error.empty())
+      return out;
+    // The hash of a standard string is the standard one.
+    if (!any_policies && container.hash != StandardContainer::none &&
+        element.kind == SchemaKind::message && !wide_string_field(element)) {
+      error = tn.substr(5) + " custom element hash is unsupported: " + name;
+      return out;
+    }
+    out.value = std::make_shared<SchemaField>(std::move(element));
     return out;
   }
 
@@ -1429,143 +1621,20 @@ struct Builder {
       return string_field(std::move(out), character, false, name);
     }
     if (s) {
-      const auto a = arg(s, 0), b = arg(s, 1);
       if (tn == "std::optional") {
         out.kind = SchemaKind::optional;
         out.optional = true;
         out.value =
-            std::make_shared<SchemaField>(describe(a, name, 1, depth + 1));
+            std::make_shared<SchemaField>(describe(arg(s, 0), name, 1, depth + 1));
         return out;
       }
-      if (tn == "std::array" || tn == "std::vector" || tn == "std::deque" ||
-          tn == "std::list" || tn == "std::set" || tn == "std::unordered_set") {
-        // A retained state admits only the standard default allocator, comparator, hash and
-        // equality. A captured value is only iterated: no policy is called, so any is admitted.
-        const unsigned expected =
-            tn == "std::array"
-                ? 2
-                : (tn == "std::set" ? 3 : (tn == "std::unordered_set" ? 4 : 2));
-        if (s->getTemplateArgs().size() != expected) {
-          error = "unsupported standard container specialization: " + name;
+      if (const auto *container = standard_container(tn)) {
+        if (container->payload_only && !payload) {
+          error = "unsupported shared state member " + name + ": " + tn +
+                  " is captured in value snapshots and context payloads only";
           return out;
         }
-        if (tn != "std::array" && !any_policies) {
-          const auto allocator =
-              spec(s->getTemplateArgs()[expected - 1].getAsType());
-          if (!allocator || template_name(allocator) != "std::allocator" ||
-              !system_default_specialization(allocator) ||
-              arg(allocator, 0).getCanonicalType() != a.getCanonicalType()) {
-            error = "unsupported container allocator: " + name;
-            return out;
-          }
-        }
-        auto default_unary = [&](unsigned index,
-                                 const char *template_name_expected) {
-          const auto *specialization =
-              spec(s->getTemplateArgs()[index].getAsType());
-          return specialization &&
-                 template_name(specialization) == template_name_expected &&
-                 system_default_specialization(specialization) &&
-                 arg(specialization, 0).getCanonicalType() ==
-                     a.getCanonicalType();
-        };
-        if (!any_policies &&
-            ((tn == "std::set" && !default_unary(1, "std::less")) ||
-             (tn == "std::unordered_set" &&
-              (!default_unary(1, "std::hash") || !default_unary(2, "std::equal_to"))))) {
-          error =
-              "unsupported comparator/hash/equality specialization: " + name;
-          return out;
-        }
-        out.kind = tn == "std::array"    ? SchemaKind::array
-                   : tn == "std::vector" ? SchemaKind::vector
-                   : tn == "std::deque"  ? SchemaKind::deque
-                   : tn == "std::list"   ? SchemaKind::list
-                   : tn == "std::set"    ? SchemaKind::set
-                                         : SchemaKind::unordered_set;
-        if (tn == "std::array" && s->getTemplateArgs()[1].getKind() ==
-                                      clang::TemplateArgument::Integral) {
-          out.fixed_count =
-              s->getTemplateArgs()[1].getAsIntegral().getZExtValue();
-        }
-        out.repeated = true;
-        auto element = describe(a, name + "[]", 1, depth + 1);
-        if (!error.empty()) {
-          return out;
-        }
-        // The hash of a standard string is the standard one.
-        if (!any_policies && tn == "std::unordered_set" && element.kind == SchemaKind::message &&
-            !wide_string_field(element)) {
-          error = "unordered_set custom element hash is unsupported: " + name;
-          return out;
-        }
-        out.value = std::make_shared<SchemaField>(std::move(element));
-        return out;
-      }
-      if (tn == "std::map" || tn == "std::unordered_map") {
-        const unsigned expected = tn == "std::map" ? 4 : 5;
-        if (s->getTemplateArgs().size() != expected) {
-          error = "unsupported map specialization: " + name;
-          return out;
-        }
-        auto default_unary = [&](unsigned index,
-                                 const char *template_expected) {
-          const auto *sp = spec(s->getTemplateArgs()[index].getAsType());
-          return sp && template_name(sp) == template_expected &&
-                 system_default_specialization(sp) &&
-                 arg(sp, 0).getCanonicalType() == a.getCanonicalType();
-        };
-        auto default_pair_allocator = [&](unsigned index) {
-          const auto *alloc = spec(s->getTemplateArgs()[index].getAsType());
-          if (!alloc || template_name(alloc) != "std::allocator" ||
-              !system_default_specialization(alloc)) {
-            return false;
-          }
-          const auto *pair = spec(arg(alloc, 0));
-          return pair && template_name(pair) == "std::pair" &&
-                 system_default_specialization(pair) &&
-                 pair->getTemplateArgs().size() == 2 &&
-                 arg(pair, 0).isConstQualified() &&
-                 arg(pair, 0).getCanonicalType().getUnqualifiedType() ==
-                     a.getCanonicalType().getUnqualifiedType() &&
-                 arg(pair, 1).getCanonicalType() == b.getCanonicalType();
-        };
-        if (!any_policies && tn == "std::map" &&
-            (!default_unary(2, "std::less") || !default_pair_allocator(3))) {
-          error = "unsupported map comparator/allocator: " + name;
-          return out;
-        }
-        if (!any_policies && tn == "std::unordered_map" &&
-            (!default_unary(2, "std::hash") || !default_unary(3, "std::equal_to") ||
-             !default_pair_allocator(4))) {
-          error = "unsupported map hash/equality/allocator: " + name;
-          return out;
-        }
-        out.kind =
-            tn == "std::map" ? SchemaKind::map : SchemaKind::unordered_map;
-        out.repeated = true;
-        auto key_field = describe(a, name + "{key}", 1, depth + 1);
-        if (!error.empty()) {
-          return out;
-        }
-        // A retained payload identifies an entry by a scalar key; a value snapshot only
-        // reads the entries back, so it takes any key that can be captured.
-        if (!any_map_key && key_field.kind != SchemaKind::boolean &&
-            key_field.kind != SchemaKind::signed_integer &&
-            key_field.kind != SchemaKind::unsigned_integer &&
-            key_field.kind != SchemaKind::enumeration &&
-            key_field.kind != SchemaKind::string) {
-          // A wide string is named as a reader sees it.
-          error = "unsupported map key type '" +
-                  (wide_string_field(key_field) ? key_field.message->cpp_type : spelling(a)) +
-                  "' (a retained context value keys a map by an integer, bool, enumeration or "
-                  "std::string): " + name;
-          return out;
-        }
-        out.key = std::make_shared<SchemaField>(std::move(key_field));
-        out.value = std::make_shared<SchemaField>(
-            describe(b, name + "{value}", 2, depth + 1));
-        return out;
+        return describe_container(*container, s, std::move(out), name, depth);
       }
       if (tn.rfind("std::", 0) == 0) {
         error = "unsupported standard type/specialization: " + tn;
@@ -1792,49 +1861,38 @@ struct DescriptorEmitter {
       }
       return full(n);
     }
-    case SchemaKind::map:
-    case SchemaKind::unordered_map: {
-      const auto n = ident(path + "_entry");
-      if (emitted_messages.insert(n).second) {
-        auto *m = file.add_message_type();
-        m->set_name(n);
-        auto *k = m->add_field();
-        k->set_name("key");
-        k->set_number(1);
-        k->set_label(FD::LABEL_OPTIONAL);
-        if (f.key->repeated) {
-          // A container key is one field: a message that holds the elements, as for a
-          // container inside a container.
-          k->set_type(FD::TYPE_MESSAGE);
-          k->set_type_name(full(container_wrapper(*f.key, path + "_key")));
-        } else {
-          set_type(*f.key, path + "_key", k);
-        }
-        auto *v = m->add_field();
-        v->set_name("value");
-        v->set_number(2);
-        v->set_label(f.value->repeated ? FD::LABEL_REPEATED
-                                       : FD::LABEL_OPTIONAL);
-        set_type(*f.value, path + "_value", v);
-      }
-      return full(n);
+    default:
+      break;
     }
-    case SchemaKind::array:
-    case SchemaKind::vector:
-    case SchemaKind::deque:
-    case SchemaKind::list:
-    case SchemaKind::set:
-    case SchemaKind::unordered_set:
-      if (f.value && (f.value->kind == SchemaKind::array ||
-                      f.value->kind == SchemaKind::vector ||
-                      f.value->kind == SchemaKind::deque ||
-                      f.value->kind == SchemaKind::list ||
-                      f.value->kind == SchemaKind::set ||
-                      f.value->kind == SchemaKind::unordered_set ||
-                      f.value->kind == SchemaKind::map ||
-                      f.value->kind == SchemaKind::unordered_map)) {
-        return full(container_wrapper(*f.value, path + "_nested"));
+    if (const auto *container = standard_container(f.kind)) {
+      if (container->shape == ContainerShape::map) {
+        // A repeated message, not a protobuf map: a multimap keeps its duplicate keys.
+        const auto n = ident(path + "_entry");
+        if (emitted_messages.insert(n).second) {
+          auto *m = file.add_message_type();
+          m->set_name(n);
+          auto *k = m->add_field();
+          k->set_name("key");
+          k->set_number(1);
+          k->set_label(FD::LABEL_OPTIONAL);
+          if (f.key->repeated) {
+            // A container key is one field: a message that holds the elements, as for a
+            // container inside a container.
+            k->set_type(FD::TYPE_MESSAGE);
+            k->set_type_name(full(container_wrapper(*f.key, path + "_key")));
+          } else {
+            set_type(*f.key, path + "_key", k);
+          }
+          auto *v = m->add_field();
+          v->set_name("value");
+          v->set_number(2);
+          v->set_label(f.value->repeated ? FD::LABEL_REPEATED : FD::LABEL_OPTIONAL);
+          set_type(*f.value, path + "_value", v);
+        }
+        return full(n);
       }
+      if (f.value && standard_container(f.value->kind))
+        return full(container_wrapper(*f.value, path + "_nested"));
       return type(*f.value, path + "_element");
     }
     return "bytes";
@@ -1896,6 +1954,20 @@ struct DescriptorEmitter {
     }
     auto *out = file.add_message_type();
     out->set_name(name);
+    // Protobuf rejects two fields whose names are equal once lowercased and stripped of
+    // underscores (their JSON names conflict), so a snapshot field keeps its own name only
+    // when it is alone in that sense.
+    const auto json_key = [](const std::string &field_name) {
+      std::string key;
+      for (const unsigned char c : field_name)
+        if (c != '_')
+          key += static_cast<char>(std::tolower(c));
+      return key;
+    };
+    std::unordered_map<std::string, std::size_t> json_keys;
+    if (snapshot)
+      for (const auto &f : m.fields)
+        ++json_keys[json_key(f.name)];
     for (const auto &f : m.fields) {
       auto *x = out->add_field();
       const bool simple =
@@ -1904,43 +1976,22 @@ struct DescriptorEmitter {
               f.name.begin(), f.name.end(),
               [](unsigned char c) { return std::isalnum(c) || c == '_'; }) &&
           !std::isdigit(static_cast<unsigned char>(f.name.front()));
-      x->set_name(snapshot || !simple ? "field_" + std::to_string(f.number) : f.name);
-      if (snapshot || !simple)
+      // A snapshot name that looks like a generated one would collide with it.
+      const bool own_name =
+          simple &&
+          (!snapshot ||
+           (json_keys[json_key(f.name)] == 1 &&
+            !(f.name.rfind("field_", 0) == 0 && f.name.size() > 6 &&
+              std::all_of(f.name.begin() + 6, f.name.end(),
+                          [](unsigned char c) { return std::isdigit(c); }))));
+      x->set_name(own_name ? f.name : "field_" + std::to_string(f.number));
+      if (!own_name)
         x->set_json_name(f.name);
       x->set_number(f.number);
       x->set_label(f.repeated ? FD::LABEL_REPEATED : FD::LABEL_OPTIONAL);
       set_type(f, m.cpp_type + "." + f.name, x);
-      switch (f.kind) {
-      case SchemaKind::optional:
-        role(x, "optional");
-        break;
-      case SchemaKind::array:
-        role(x, "array:" + std::to_string(f.fixed_count));
-        break;
-      case SchemaKind::vector:
-        role(x, "vector");
-        break;
-      case SchemaKind::deque:
-        role(x, "deque");
-        break;
-      case SchemaKind::list:
-        role(x, "list");
-        break;
-      case SchemaKind::set:
-        role(x, "set");
-        break;
-      case SchemaKind::unordered_set:
-        role(x, "unordered_set");
-        break;
-      case SchemaKind::map:
-        role(x, "map");
-        break;
-      case SchemaKind::unordered_map:
-        role(x, "unordered_map");
-        break;
-      default:
-        break;
-      }
+      if (const auto text = container_role(f); !text.empty())
+        role(x, text);
     }
   }
 };
@@ -2030,38 +2081,7 @@ bool collect_container_roles(const SchemaMessage &root, std::vector<std::string>
   collect_roles = [&](const SchemaField &field, const std::string &path) {
     if (!error.empty())
       return;
-    std::string role;
-    switch (field.kind) {
-    case SchemaKind::optional:
-      role = "optional";
-      break;
-    case SchemaKind::array:
-      role = "array:" + std::to_string(field.fixed_count);
-      break;
-    case SchemaKind::vector:
-      role = "vector";
-      break;
-    case SchemaKind::map:
-      role = "map";
-      break;
-    case SchemaKind::deque:
-      role = "deque";
-      break;
-    case SchemaKind::list:
-      role = "list";
-      break;
-    case SchemaKind::set:
-      role = "set";
-      break;
-    case SchemaKind::unordered_set:
-      role = "unordered_set";
-      break;
-    case SchemaKind::unordered_map:
-      role = "unordered_map";
-      break;
-    default:
-      break;
-    }
+    const auto role = container_role(field);
     if (!role.empty()) {
       roles.push_back(path + "=" + role);
       if (roles.size() > kMaxContainerRoles) {
@@ -2163,10 +2183,15 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
     }
     if (auto *s = spec(t)) {
       auto n = template_name(s);
-      if (n == "std::optional" || n == "std::array" || n == "std::vector" ||
-          n == "std::deque" || n == "std::list" || n == "std::set" ||
-          n == "std::unordered_set") {
+      if (n == "std::optional") {
         gather_type(arg(s, 0));
+        return;
+      }
+      // An element, or a key and a value; an adaptor holds the container of the element.
+      if (const auto *container = standard_container(n)) {
+        gather_type(arg(s, 0));
+        if (container->shape == ContainerShape::map)
+          gather_type(arg(s, 1));
         return;
       }
       if (snapshot && owning_snapshot_pointer(n) && snapshot_pointee(arg(s, 0))) {
@@ -2178,7 +2203,7 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
           gather_type(element.getAsType());
         return;
       }
-      if (n == "std::map" || n == "std::unordered_map" || (snapshot && n == "std::pair")) {
+      if (snapshot && n == "std::pair") {
         gather_type(arg(s, 0));
         gather_type(arg(s, 1));
         return;
@@ -2263,12 +2288,44 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
   }
   std::ostringstream source;
   source << "namespace tracer::context_engine {\n";
+  // A tag that the generated code cannot name, because it is a private or protected member
+  // of a class, is named through an alias that an explicit instantiation obtains: access is
+  // not checked there, as it is not for the member the Grant instantiations name.
+  std::unordered_map<const clang::TagDecl *, std::string> aliases;
+  bool grant_type_emitted = false;
+  const auto spell = [&](const clang::TagDecl *tag, const std::string &spelling) {
+    if (!snapshot || !inaccessible_tag(tag))
+      return "::" + spelling;
+    const auto [found, inserted] = aliases.emplace(tag->getCanonicalDecl(), std::string{});
+    if (inserted) {
+      const auto number = std::to_string(aliases.size() - 1);
+      found->second = "::tracer::context_engine::snapshot_access::Type" + number;
+      source << "namespace snapshot_access {\n";
+      if (!grant_type_emitted) {
+        grant_type_emitted = true;
+        source << "template<class Tag, class T> struct GrantType {\n"
+                  "  friend constexpr auto granted_type(Tag) { return static_cast<T*>(nullptr); }\n"
+                  "};\n";
+      }
+      source << "struct TypeTag" << number << " { friend constexpr auto granted_type(TypeTag"
+             << number << "); };\n"
+             << "template struct GrantType<TypeTag" << number << ", ::" << spelling << ">;\n"
+             << "using Type" << number << " = std::remove_pointer_t<decltype(granted_type(TypeTag"
+             << number << "{}))>;\n}\n";
+    }
+    return found->second;
+  };
+  const auto record_name = [&](const clang::CXXRecordDecl *record) {
+    return spell(record, record_spelling(record));
+  };
   for (const auto &value : standard_values)
-    source << standard_value_codec(value);
-  for (const auto *record : unions)
-    source << "template <> struct UnionAlternatives<::" << record_spelling(record) << "> {\n"
+    source << standard_value_codec(value, spell(value.record, value.spelling.substr(2)));
+  for (const auto *record : unions) {
+    const auto type_name = record_name(record);
+    source << "template <> struct UnionAlternatives<" << type_name << "> {\n"
            << " static constexpr const char *text = "
            << string_literal(union_alternatives(record)) << ";\n};\n";
+  }
   std::size_t next_tag = 0;
   if (snapshot) {
     source << "namespace snapshot_access {\n"
@@ -2301,15 +2358,15 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
   // definition comes later, and a template that names it must find the
   // specialization, not instantiate the scalar primary.
   for (const auto *record : records) {
-    const auto type_name = record_spelling(record);
-    source << "template <> struct Codec<::" << type_name << "> {\n"
-           << " static bool write_fields(BoundedProtoWriter& w, const ::" << type_name
+    const auto type_name = record_name(record);
+    source << "template <> struct Codec<" << type_name << "> {\n"
+           << " static bool write_fields(BoundedProtoWriter& w, const " << type_name
            << "& value, EncodeBudget& budget, std::uint32_t& field_number) noexcept;\n"
-           << " static bool write(BoundedProtoWriter& w, std::uint32_t field, const ::"
+           << " static bool write(BoundedProtoWriter& w, std::uint32_t field, const "
            << type_name << "& value, EncodeBudget& budget) noexcept;\n};\n";
   }
   for (const auto *record : records) {
-    const auto type_name = record_spelling(record);
+    const auto type_name = record_name(record);
     std::ostringstream fields;
     SubobjectWalk walk(record);
     const auto emit_fields = [&](auto &&emit, const clang::CXXRecordDecl *r,
@@ -2321,12 +2378,12 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
         const auto *br = base.getType()->getAsCXXRecordDecl()->getDefinition();
         if (!walk.take(base, br))
           continue;
-        const auto base_name = record_spelling(br);
+        const auto base_name = record_name(br);
         // Snapshot access: an otherwise valid derived-to-base reference conversion can
         // ignore base access with the explicit cast syntax.
         emit(emit, br,
-             snapshot ? "((const ::" + base_name + "&)" + object + ")"
-                      : "static_cast<const ::" + base_name + "&>(" + object + ")");
+             snapshot ? "((const " + base_name + "&)" + object + ")"
+                      : "static_cast<const " + base_name + "&>(" + object + ")");
       }
       for (const auto *field : r->fields()) {
         if (!selection.includes(record, *field))
@@ -2370,7 +2427,19 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
             result.error = "unsupported snapshot bit-field width: " + name;
             return;
           }
-          expression = "snapshot_access::bit_field<" + canonical(field->getType()) +
+          if (unnamed_enumeration(field->getType())) {
+            result.error = "bit-field of an unnamed enumeration cannot be captured: " + name;
+            return;
+          }
+          // The type as C++ spells it: bool, not _Bool; an enumeration through a name the
+          // generated code can use.
+          clang::PrintingPolicy policy(ast.getLangOpts());
+          policy.SuppressTagKeyword = true;
+          const auto bit_type = field->getType().getCanonicalType().getUnqualifiedType();
+          const auto bit_spelling = bit_type.getAsString(policy);
+          const auto *bit_enum = llvm::dyn_cast_or_null<clang::EnumDecl>(bit_type->getAsTagDecl());
+          expression = "snapshot_access::bit_field<" +
+                       (bit_enum ? spell(bit_enum, bit_spelling) : bit_spelling) +
                        ">(__builtin_addressof(" + object + "), " +
                        std::to_string(ast.getASTRecordLayout(r).getFieldOffset(field->getFieldIndex())) +
                        ", " + std::to_string(width) + ")";
@@ -2400,13 +2469,13 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
     emit_fields(emit_fields, record, "value");
     if (!result.error.empty())
       return result;
-    source << "inline bool Codec<::" << type_name
-           << ">::write_fields(BoundedProtoWriter& w, const ::" << type_name
+    source << "inline bool Codec<" << type_name
+           << ">::write_fields(BoundedProtoWriter& w, const " << type_name
            << "& value, EncodeBudget& budget, std::uint32_t& field_number) "
               "noexcept {\n" << fields.str();
     source << "  return true;\n}\n"
-           << "inline bool Codec<::" << type_name
-           << ">::write(BoundedProtoWriter& w, std::uint32_t field, const ::"
+           << "inline bool Codec<" << type_name
+           << ">::write(BoundedProtoWriter& w, std::uint32_t field, const "
            << type_name << "& value, EncodeBudget& budget) noexcept {\n"
            << "  if (budget.max_items > budget.item_cap || !w.begin_message(field)) "
               "return false; std::uint32_t field_number=1; const bool "
@@ -2450,11 +2519,14 @@ render_context_codec_sources(clang::ASTContext& ast,
     }
     if (const auto *special = spec(type)) {
       const auto name = template_name(special);
-      if (name == "std::optional" || name == "std::array" ||
-          name == "std::vector" || name == "std::deque" ||
-          name == "std::list" || name == "std::set" ||
-          name == "std::unordered_set") {
+      if (name == "std::optional") {
         visit(arg(special, 0));
+        return;
+      }
+      if (const auto *container = standard_container(name)) {
+        visit(arg(special, 0));
+        if (container->shape == ContainerShape::map)
+          visit(arg(special, 1));
         return;
       }
       if (access_policy == CodecAccess::snapshot_members && owning_snapshot_pointer(name) &&
@@ -2468,8 +2540,7 @@ render_context_codec_sources(clang::ASTContext& ast,
           visit(element.getAsType());
         return;
       }
-      if (name == "std::map" || name == "std::unordered_map" ||
-          (access_policy == CodecAccess::snapshot_members && name == "std::pair")) {
+      if (access_policy == CodecAccess::snapshot_members && name == "std::pair") {
         visit(arg(special, 0));
         visit(arg(special, 1));
         return;
@@ -2672,18 +2743,8 @@ query_field_path(::tracer::compat::span<const std::shared_ptr<const SchemaRecord
       field = &*f;
       if (i + 1 < path.size()) {
         const SchemaField *nested = field;
-        if (nested->kind == SchemaKind::optional ||
-            nested->kind == SchemaKind::array ||
-            nested->kind == SchemaKind::vector ||
-            nested->kind == SchemaKind::deque ||
-            nested->kind == SchemaKind::list ||
-            nested->kind == SchemaKind::set ||
-            nested->kind == SchemaKind::unordered_set) {
+        if (nested->kind == SchemaKind::optional || standard_container(nested->kind))
           nested = nested->value.get();
-        } else if (nested->kind == SchemaKind::map ||
-                   nested->kind == SchemaKind::unordered_map) {
-          nested = nested->value.get();
-        }
         if (!nested || nested->kind != SchemaKind::message) {
           valid = false;
           break;

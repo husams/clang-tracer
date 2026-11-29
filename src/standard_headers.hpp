@@ -86,6 +86,7 @@ inline const std::vector<Entry> &builtin_entries() {
     add("<unordered_set>", {"std::unordered_set", "std::unordered_multiset"});
     add("<stack>", {"std::stack"});
     add("<queue>", {"std::queue", "std::priority_queue"});
+    add("<valarray>", {"std::valarray"});
     add("<utility>", {"std::pair", "std::in_place_t", "std::piecewise_construct_t",
                       "std::integer_sequence"});
     add("<tuple>", {"std::tuple"});

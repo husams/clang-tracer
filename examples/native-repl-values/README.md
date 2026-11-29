@@ -158,8 +158,10 @@ contents, not the iteration order of unordered containers.
 
 Values are owned snapshots: arguments reflect entry values and results reflect
 return values. They remain readable after detach or target exit. These are
-examples cover the supported type families. Automatic target capture excludes
-private/protected fields, unions, bit-fields, raw pointees, wide/custom strings,
-smart pointers, `std::tuple`, and `std::variant`. Existing snapshot
-size/schema limits still apply; see
+examples cover the supported type families. Automatic target capture also reads
+private and protected fields, bit-fields, built-in arrays, unions (as their
+bytes), smart pointers, `std::pair`, `std::tuple`, `std::variant` and
+`std::any`, and keeps the address of a raw pointer without reading what it
+points to. It excludes wide/custom strings and standard types without a codec.
+Existing snapshot size/schema limits still apply; see
 [`docs/native-repl.md`](../../docs/native-repl.md).
