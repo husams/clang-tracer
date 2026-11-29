@@ -2900,6 +2900,15 @@ A `std::mutex`, `std::condition_variable`, stream, `std::thread` and
 `PARTIAL`, and no lock is taken. Shared-context state (`State<T>`) does not
 admit these types.
 
+A `std::map` or `std::unordered_map` is read as a list of entries, each with a `key` and a
+`value`, and its key can be any type that is captured itself: a record, a floating-point number,
+a wide string, a `std::optional`, a `std::pair`, `std::tuple` or `std::variant` (wherever those
+are captured), or a container. A container key reads as a sequence (an empty one as an empty
+sequence), and the key of a disengaged `std::optional` reads as null. `as<std::map<K, V>>()`
+converts such keys with the codecs of `K`, and the entries keep the order the map iterates in.
+Shared-context state (`State<T>`) and retained context payloads still need a key that is an
+integer, a `bool`, an enumeration or a `std::string`.
+
 Standard containers are captured as repeated values of their elements, as a
 member of a record, inside another container or `std::optional`, and as an
 argument or result. `std::array`, `std::vector`, `std::deque`, `std::list`,
@@ -2920,8 +2929,12 @@ read gives back:
 | `std::queue<T, C>` | `queue:deque` or `queue:list` | The storage. | Front to back: the first element is `front()` and the last is `back()`. | `as<std::queue<T, C>>()` |
 | `std::priority_queue<T, C, Compare>` | `priority_queue:vector` or `priority_queue:deque` | The storage. | The heap order of the target's comparator: the first element is `top()`. It is neither sorted nor the order the queue pops in. | `as<std::priority_queue<T, C, Compare>>()` restores the storage exactly. |
 
-The keys of a multimap follow the rule of `std::map`: a number, an enumeration,
-a `bool` or a string. `std::multiset` and `std::multimap` need `std::less` and
+The keys of a `std::multimap` and a `std::unordered_multimap` follow the rule of
+`std::map` and `std::unordered_map` (above): in a value snapshot any key that is
+captured itself, in a retained context payload an integer, a `bool`, an
+enumeration or a `std::string`. A truncation inside the value of such an entry
+names the entry by its index, not by its key, because two entries can share a
+key. `std::multiset` and `std::multimap` need `std::less` and
 `std::unordered_multiset` and `std::unordered_multimap` need `std::hash` and
 `std::equal_to` of the key, and every container the standard allocator; a
 custom one is left out with the reason, naming the member, as it is for the

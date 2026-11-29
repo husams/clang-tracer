@@ -9,6 +9,10 @@
 #include <string>
 #include <vector>
 
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/descriptor.pb.h>
+#include <google/protobuf/io/coded_stream.h>
+
 #include <clang/AST/RecursiveASTVisitor.h>
 #include <clang/Frontend/ASTUnit.h>
 #include <clang/Tooling/Tooling.h>
@@ -1007,6 +1011,11 @@ struct SetAllocator { std::multiset<int, std::less<int>, Allocator<int>> bad; };
 struct ListAllocator { std::forward_list<int, Allocator<int>> bad; };
 struct RecordKey { std::multimap<Rec, int> bad; };
 struct RecordHash { std::unordered_multiset<Rec, RecHash, RecEqual> bad; };
+struct DoubleKeys {
+  std::multimap<double, int> ordered;
+  std::unordered_multimap<double, int> hashed;
+  std::multimap<std::vector<int>, int> by_list;
+};
 struct OrdinaryState : tracer::shared_state<Scope> {
   std::map<int, int> m;
   std::set<int> s;
@@ -1278,7 +1287,7 @@ struct NestedState : tracer::shared_state<Scope> { std::vector<std::forward_list
         {"MapCompare", "unsupported map comparator/allocator: bad"},
         {"SetAllocator", "unsupported container allocator: bad"},
         {"ListAllocator", "unsupported container allocator: bad"},
-        {"RecordKey", "unsupported non-scalar map key: bad"},
+        {"RecordKey", "unsupported map key type 'containers::Rec'"},
         {"RecordHash", "unsupported comparator/hash/equality specialization: bad"}};
     for (const auto &[name, reason] : refused) {
       const auto result = build(name, access);
@@ -1288,6 +1297,31 @@ struct NestedState : tracer::shared_state<Scope> { std::vector<std::forward_list
                 result.error.compare(result.error.size() - 5, 5, ": bad") == 0,
             std::string(name) + " expected '" + reason + "', got '" + result.error + "'");
     }
+  }
+
+  // The multi maps take the key rule of the maps: any capturable key in a value snapshot, a scalar
+  // one in a retained payload.
+  for (const auto access : {CodecAccess::public_members, CodecAccess::snapshot_members}) {
+    const auto retained = build_payload_schema(context, type_of("DoubleKeys"),
+                                               family("containers::DoubleKeys"), {}, access);
+    check(!retained && retained.error.find("unsupported map key type 'double'") != std::string::npos,
+          "a retained multimap keyed by a double: " + retained.error);
+    const auto snapshot = build_payload_schema(
+        context, type_of("DoubleKeys"), family("containers::DoubleKeys"), {}, access, {},
+        SchemaRecursion::reject, SchemaBorrowedViews::reject, SchemaMapKeys::any);
+    check(bool(snapshot), "a multimap keyed by a double in a snapshot: " + snapshot.error);
+    check(named(fields_of(snapshot), "by_list").key->repeated &&
+              named(fields_of(snapshot), "by_list").kind == SchemaKind::multimap,
+          "a container key of a multimap");
+    const auto codec = render_payload_codec_source(
+        context, type_of("DoubleKeys"), access, {}, SchemaRecursion::reject,
+        SchemaBorrowedViews::reject, SchemaMapKeys::any);
+    check(bool(codec), "codec of multimaps with any key: " + codec.error);
+    auto codec_ast = clang::tooling::buildASTFromCodeWithArgs(
+        "#include \"context_codec.hpp\"\n" + source + codec.source, arguments,
+        "standard-container-key-codec-fixture.cc");
+    check(codec_ast && !codec_ast->getDiagnostics().hasErrorOccurred(),
+          "generated codec for multimaps with any key did not compile");
   }
 
   // Retained shared state keeps the containers it had, and refuses the new ones with a reason
@@ -1312,6 +1346,555 @@ struct NestedState : tracer::shared_state<Scope> { std::vector<std::forward_list
     check(!state && state.error == reason,
           std::string(name) + " expected '" + reason + "', got '" + state.error + "'");
   }
+}
+} // namespace
+
+namespace {
+// Map keys (issue #173): a value snapshot admits any key that can itself be captured, a
+// retained context payload keeps the scalar rule. A container key is one message that holds
+// its elements, so the entry has a single `key` field.
+void verify_map_key_schema(const std::vector<std::string> &arguments) {
+  const std::string source = R"cpp(
+#include <array>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <variant>
+#include <vector>
+#include "tracer/context.hpp"
+namespace map_keys {
+struct Scope {};
+enum class Color { red, green };
+struct Key {
+  int a = 0, b = 0;
+  bool operator<(const Key &o) const { return a != o.a ? a < o.a : b < o.b; }
+};
+struct HashedKey {
+  int a = 0;
+  bool operator==(const HashedKey &o) const { return a == o.a; }
+};
+}
+namespace std {
+template <> struct hash<map_keys::HashedKey> {
+  size_t operator()(const map_keys::HashedKey &k) const { return static_cast<size_t>(k.a); }
+};
+}
+namespace map_keys {
+struct RecordKey { std::map<Key, int> m; };
+struct DoubleKey { std::map<double, int> m; };
+struct FloatKey { std::map<float, std::string> m; };
+struct OptionalKey { std::map<std::optional<int>, int> m; };
+struct VectorKey { std::map<std::vector<int>, int> m; };
+struct NestedKey { std::map<std::vector<std::vector<int>>, int> m; };
+struct MapKey { std::map<std::map<int, int>, int> m; };
+struct ArrayKey { std::map<std::array<int, 2>, int> m; };
+struct HashedOptional { std::unordered_map<std::optional<int>, std::string> m; };
+struct WideKey { std::map<std::u16string, int> m; };
+struct RecordValue { std::map<Key, std::vector<std::string>> m; };
+struct DoubleVector { std::map<double, std::vector<int>> m; };
+struct StringVector { std::map<std::string, std::vector<int>> m; };
+struct IntVector { std::map<int, std::vector<int>> m; };
+struct PairKey { std::map<std::pair<int, int>, int> m; };
+struct TupleKey { std::map<std::tuple<int, std::string>, int> m; };
+struct VariantKey { std::map<std::variant<int, std::string>, int> m; };
+struct Scalars {
+  std::map<std::string, int> by_name;
+  std::map<Color, int> by_color;
+  std::map<int, int> by_number;
+  std::map<bool, int> by_flag;
+  std::unordered_map<unsigned, int> by_unsigned;
+};
+struct CustomHash { std::unordered_map<HashedKey, int, std::hash<HashedKey>> m; };
+struct BadKey { int keep = 1; std::map<std::mutex, int> by_lock; int last = 2; };
+struct DoubleState : tracer::shared_state<Scope> { std::map<double, int> m; };
+struct RecordState : tracer::shared_state<Scope> { std::map<Key, int> m; };
+struct ScalarState : tracer::shared_state<Scope> { std::map<std::string, int> m; };
+}
+)cpp";
+  auto ast = clang::tooling::buildASTFromCodeWithArgs(source, arguments, "map-key-fixture.cc");
+  if (!ast || ast->getDiagnostics().hasErrorOccurred())
+    throw std::runtime_error("map key fixture failed to parse");
+  auto &context = ast->getASTContext();
+  const auto check = [](bool ok, const std::string &what) {
+    if (!ok)
+      throw std::runtime_error("map key schema: " + what);
+  };
+  const auto record = [&](const std::string &name) {
+    SchemaRecordFinder finder;
+    finder.name = "map_keys::" + name;
+    finder.TraverseDecl(context.getTranslationUnitDecl());
+    check(finder.record != nullptr, "fixture record missing: " + name);
+    return finder.record;
+  };
+  const auto family = [](const std::string &type) {
+    StateFamilyKey key;
+    key.source_lineage_id[0] = 0x73;
+    key.cpp_state_type = type;
+    key.cpp_scope_type = "map_keys::Scope";
+    return key;
+  };
+  const auto type_of = [&](const char *name) {
+    return clang::QualType(record(name)->getTypeForDecl(), 0);
+  };
+  const auto build = [&](const char *name, CodecAccess access, SchemaMapKeys keys,
+                         CapturePlan *plan = nullptr) {
+    SnapshotFieldSelection selection;
+    selection.plan = plan;
+    return build_payload_schema(context, type_of(name), family(std::string("map_keys::") + name),
+                                {}, access, selection, SchemaRecursion::allow,
+                                SchemaBorrowedViews::allow, keys);
+  };
+  const auto compiles = [&](const char *name, CodecAccess access) {
+    const auto codec = render_payload_codec_source(context, type_of(name), access, {},
+                                                   SchemaRecursion::allow,
+                                                   SchemaBorrowedViews::allow, SchemaMapKeys::any);
+    check(bool(codec), std::string("codec generation failed for ") + name + ": " + codec.error);
+    auto codec_ast = clang::tooling::buildASTFromCodeWithArgs(
+        "#include \"context_codec.hpp\"\n" + source + codec.source, arguments,
+        "map-key-codec-fixture.cc");
+    check(codec_ast && !codec_ast->getDiagnostics().hasErrorOccurred(),
+          std::string("generated codec did not compile for ") + name);
+  };
+  using FD = google::protobuf::FieldDescriptor;
+  // The entry message of the map `m`, its key field, and the roles the schema lists.
+  const auto root_of = [&](const SchemaResult &built, google::protobuf::DescriptorPool &pool) {
+    google::protobuf::FileDescriptorSet files;
+    check(files.ParseFromString(built.record->descriptor_set), "descriptor set does not parse");
+    for (const auto &file : files.file())
+      check(pool.BuildFile(file) != nullptr, "descriptor rejected by a pool");
+    const auto *root = pool.FindMessageTypeByName(built.record->root_type);
+    check(root != nullptr, "root message is missing");
+    return root;
+  };
+  const auto entry_of = [&](const SchemaResult &built, google::protobuf::DescriptorPool &pool,
+                            int number) -> const google::protobuf::Descriptor * {
+    const auto *root = root_of(built, pool);
+    const auto *value = root->FindFieldByNumber(1);
+    check(value && value->message_type(), "root has no record");
+    const auto *map = value->message_type()->FindFieldByNumber(number);
+    check(map && map->is_repeated() && map->message_type(), "the map is not a repeated entry");
+    return map->message_type();
+  };
+  const auto has_role = [&](const SchemaResult &built, const std::string &role) {
+    const auto &roles = built.record->container_roles;
+    return std::find(roles.begin(), roles.end(), role) != roles.end();
+  };
+  const auto map_field = [&](const SchemaResult &built) -> const SchemaField & {
+    const auto &fields = built.record->root->fields[0].message->fields;
+    check(!fields.empty() && fields[0].key && fields[0].value, "the first member is not a map");
+    return fields[0];
+  };
+
+  struct Case {
+    const char *name;
+    SchemaKind key;
+    bool container;                // The key is a container: one wrapper message.
+    FD::Type type;                 // The type of `key` in the entry.
+    std::vector<std::string> roles; // Roles the key adds.
+    const char *spelling;          // Part of the key type in the refusal of a retained payload.
+    bool snapshot_only = false;    // The key type is only described under snapshot access.
+  };
+  const std::vector<Case> cases{
+      {"RecordKey", SchemaKind::message, false, FD::TYPE_MESSAGE, {}, "map_keys::Key"},
+      {"DoubleKey", SchemaKind::float64, false, FD::TYPE_DOUBLE, {}, "'double'"},
+      {"FloatKey", SchemaKind::float32, false, FD::TYPE_FLOAT, {}, "'float'"},
+      {"OptionalKey", SchemaKind::optional, false, FD::TYPE_MESSAGE, {"1.1/key=optional"},
+       "std::optional"},
+      {"VectorKey", SchemaKind::vector, true, FD::TYPE_MESSAGE, {"1.1/key=vector"}, "std::vector"},
+      {"NestedKey", SchemaKind::vector, true, FD::TYPE_MESSAGE,
+       {"1.1/key=vector", "1.1/key/value=vector"}, "std::vector"},
+      {"MapKey", SchemaKind::map, true, FD::TYPE_MESSAGE, {"1.1/key=map"}, "std::map"},
+      {"ArrayKey", SchemaKind::array, true, FD::TYPE_MESSAGE, {"1.1/key=array:2"}, "std::array"},
+      {"HashedOptional", SchemaKind::optional, false, FD::TYPE_MESSAGE, {"1.1/key=optional"},
+       "std::optional"},
+      {"WideKey", SchemaKind::message, false, FD::TYPE_MESSAGE, {}, "u16string"},
+      {"RecordValue", SchemaKind::message, false, FD::TYPE_MESSAGE, {}, "map_keys::Key"},
+      {"PairKey", SchemaKind::message, false, FD::TYPE_MESSAGE, {}, "std::pair", true},
+      {"TupleKey", SchemaKind::message, false, FD::TYPE_MESSAGE, {}, "std::tuple", true},
+      {"VariantKey", SchemaKind::message, false, FD::TYPE_MESSAGE,
+       {"1.1/key.2=optional", "1.1/key.3=optional"}, "std::variant", true},
+  };
+  for (const auto access : {CodecAccess::public_members, CodecAccess::snapshot_members}) {
+    const bool snapshot = access == CodecAccess::snapshot_members;
+    for (const auto &c : cases) {
+      const std::string what = std::string(c.name) + (snapshot ? " (snapshot)" : " (public)");
+      const auto refused = build(c.name, access, SchemaMapKeys::scalar);
+      check(!refused, what + " was accepted by a retained payload");
+      if (c.snapshot_only && !snapshot) {
+        // The key type is not described at all on this route (issue #178).
+        const auto any = build(c.name, access, SchemaMapKeys::any);
+        check(!any && any.error.find("unsupported standard type/specialization") !=
+                          std::string::npos,
+              what + " expected the standard type refusal, got '" + any.error + "'");
+        continue;
+      }
+      check(refused.error.rfind("unsupported map key type '", 0) == 0 &&
+                refused.error.find(c.spelling) != std::string::npos &&
+                refused.error.find("an integer, bool, enumeration or std::string): m") !=
+                    std::string::npos,
+            what + " refusal: " + refused.error);
+      const auto built = build(c.name, access, SchemaMapKeys::any);
+      check(bool(built), what + " rejected with the switch: " + built.error);
+      const auto &field = map_field(built);
+      check(field.kind == SchemaKind::map || field.kind == SchemaKind::unordered_map,
+            what + " is not a map");
+      check(field.key->kind == c.key && field.key->repeated == c.container,
+            what + " key shape");
+      google::protobuf::DescriptorPool pool;
+      const auto *entry = entry_of(built, pool, 1);
+      check(entry->field_count() == 2, what + " entry fields");
+      const auto *key = entry->FindFieldByNumber(1);
+      check(key && key->name() == "key" && key->label() == FD::LABEL_OPTIONAL &&
+                key->type() == c.type,
+            what + " the key is a singular " + (key ? key->type_name() : "missing"));
+      const auto *value = entry->FindFieldByNumber(2);
+      check(value && value->name() == "value", what + " value field");
+      if (c.container) {
+        const auto *wrapper = key->message_type();
+        check(wrapper && wrapper->field_count() == 1 && wrapper->field(0)->number() == 1 &&
+                  wrapper->field(0)->name() == "items" && wrapper->field(0)->is_repeated(),
+              what + " the container key is not one wrapper message");
+      } else if (field.key->kind == SchemaKind::optional) {
+        const auto *wrapper = key->message_type();
+        check(wrapper && wrapper->field_count() == 1 && !wrapper->field(0)->is_repeated(),
+              what + " the optional key is not one value");
+      }
+      check(has_role(built, field.kind == SchemaKind::map ? "1.1=map" : "1.1=unordered_map"),
+            what + " map role");
+      for (const auto &role : c.roles)
+        check(has_role(built, role), what + " role " + role);
+      std::size_t key_roles = 0;
+      for (const auto &role : built.record->container_roles)
+        key_roles += role.find("/key") != std::string::npos;
+      std::string listed;
+      for (const auto &role : built.record->container_roles)
+        listed += " " + role;
+      check(key_roles == c.roles.size(), what + " roles of the key:" + listed);
+      compiles(c.name, access);
+    }
+    // The one key a container wraps keeps its elements as the wrapper's own: a vector of
+    // vectors nests one wrapper in the other.
+    {
+      const auto built = build("NestedKey", access, SchemaMapKeys::any);
+      google::protobuf::DescriptorPool pool;
+      const auto *wrapper = entry_of(built, pool, 1)->FindFieldByNumber(1)->message_type();
+      const auto *inner = wrapper->field(0)->message_type();
+      check(inner && inner->field_count() == 1 && inner->field(0)->is_repeated() &&
+                inner->field(0)->type() == FD::TYPE_SINT32,
+            "the nested container key holds no inner wrapper");
+    }
+    // What a retained payload accepts is not changed by the switch.
+    const auto scalars = build("Scalars", access, SchemaMapKeys::scalar);
+    check(bool(scalars), "scalar keys rejected: " + scalars.error);
+    const auto with_switch = build("Scalars", access, SchemaMapKeys::any);
+    check(bool(with_switch), "scalar keys rejected with the switch: " + with_switch.error);
+    check(scalars.record->descriptor_set == with_switch.record->descriptor_set &&
+              scalars.record->container_roles == with_switch.record->container_roles,
+          "the switch changed the schema of scalar keys");
+    // A custom hash stays unsupported with or without the switch (issue #174).
+    for (const auto keys : {SchemaMapKeys::scalar, SchemaMapKeys::any}) {
+      const auto custom = build("CustomHash", access, keys);
+      check(!custom && custom.error.find("unsupported map hash/equality/allocator: m") !=
+                           std::string::npos,
+            "a custom hash: " + custom.error);
+    }
+    // A key that cannot be captured says why, and a capture plan leaves the member out and
+    // keeps the rest.
+    const auto bad = build("BadKey", access, SchemaMapKeys::any);
+    check(!bad && bad.error.find("std::mutex") != std::string::npos &&
+              bad.error.find("map key") == std::string::npos,
+          "an unsupported key reports its own reason: " + bad.error);
+    CapturePlan plan;
+    const auto partial = build("BadKey", access, SchemaMapKeys::any, &plan);
+    check(bool(partial), "a plan rejected an unsupported key: " + partial.error);
+    const auto &message = *partial.record->root->fields[0].message;
+    check(message.fields.size() == 2 && message.fields[0].name == "keep" &&
+              message.fields[1].name == "last" && message.unavailable.size() == 1 &&
+              message.unavailable[0].name == "by_lock" && message.unavailable[0].number == 2 &&
+              message.unavailable[0].reason.find("std::mutex") != std::string::npos &&
+              message.unavailable[0].reason.find("map key") == std::string::npos,
+          "the member with the unsupported key is not left out with its reason");
+  }
+  // The codecs write what the descriptor says. Each map is encoded as a member of a record
+  // (the path starts with the record field and the map field), read back from the wire, and
+  // every cut is checked against the descriptor of the schema.
+  struct Item {
+    std::uint32_t field;
+    unsigned wire;
+    std::uint64_t number;
+    std::string bytes;
+  };
+  const auto walk = [&](std::string_view bytes) {
+    std::vector<Item> items;
+    google::protobuf::io::CodedInputStream in(reinterpret_cast<const std::uint8_t *>(bytes.data()),
+                                              static_cast<int>(bytes.size()));
+    for (std::uint32_t tag; (tag = in.ReadTag()) != 0;) {
+      Item item{tag >> 3, tag & 7, 0, {}};
+      if (item.wire == 0) {
+        check(in.ReadVarint64(&item.number), "bad varint");
+      } else if (item.wire == 1) {
+        check(in.ReadLittleEndian64(&item.number), "bad fixed64");
+      } else if (item.wire == 2) {
+        std::uint32_t size = 0;
+        check(in.ReadVarint32(&size) && in.ReadString(&item.bytes, static_cast<int>(size)),
+              "bad length-delimited field");
+      } else {
+        check(false, "unexpected wire type");
+      }
+      items.push_back(std::move(item));
+    }
+    check(in.ConsumedEntireMessage(), "the wire does not end cleanly");
+    return items;
+  };
+  const auto zigzag = [](std::int64_t v) {
+    return (static_cast<std::uint64_t>(v) << 1) ^ static_cast<std::uint64_t>(v >> 63);
+  };
+  const auto bits = [](double v) {
+    std::uint64_t out = 0;
+    std::memcpy(&out, &v, sizeof(out));
+    return out;
+  };
+  const auto numbered = [&](const std::vector<Item> &items, std::uint32_t field) {
+    std::vector<const Item *> found;
+    for (const auto &item : items)
+      if (item.field == field)
+        found.push_back(&item);
+    return found;
+  };
+  // The path of a cut as text: f<field>, i<index>, s:<key>, k<signed key>.
+  using Step = EncodeBudget::PathStep;
+  const auto text_of = [](const std::vector<Step> &path) {
+    std::string out;
+    for (const auto &step : path) {
+      if (!out.empty())
+        out += '/';
+      switch (step.selector) {
+      case EncodeBudget::Selector::field_number: out += "f" + std::to_string(step.number); break;
+      case EncodeBudget::Selector::list_index: out += "i" + std::to_string(step.number); break;
+      case EncodeBudget::Selector::string_key: out += "s:" + std::string(step.string_value); break;
+      case EncodeBudget::Selector::signed_key:
+        out += "k" + std::to_string(step.signed_value);
+        break;
+      default: out += "?"; break;
+      }
+    }
+    return out;
+  };
+  // The rule of valid_capture_path in context_receiver.cpp, which is local to that file.
+  const auto valid_path = [](const google::protobuf::Descriptor *root,
+                             const std::vector<Step> &path) {
+    const auto *current = root;
+    const FD *pending = nullptr;
+    for (const auto &step : path) {
+      if (step.selector == EncodeBudget::Selector::field_number) {
+        if (pending) {
+          if (pending->is_repeated() || pending->type() != FD::TYPE_MESSAGE)
+            return false;
+          current = pending->message_type();
+          pending = nullptr;
+        }
+        if (!current)
+          return false;
+        pending = current->FindFieldByNumber(static_cast<int>(step.number));
+        if (!pending)
+          return false;
+        continue;
+      }
+      if (!pending || !pending->is_repeated())
+        return false;
+      if (step.selector == EncodeBudget::Selector::list_index) {
+        current = pending->type() == FD::TYPE_MESSAGE ? pending->message_type() : nullptr;
+      } else {
+        if (pending->type() != FD::TYPE_MESSAGE)
+          return false;
+        current = pending->message_type();
+        const auto *key = current->FindFieldByNumber(1);
+        const bool matches =
+            key && ((step.selector == EncodeBudget::Selector::string_key &&
+                     key->type() == FD::TYPE_STRING) ||
+                    (step.selector == EncodeBudget::Selector::signed_key &&
+                     (key->type() == FD::TYPE_SINT32 || key->type() == FD::TYPE_SINT64)));
+        if (!matches)
+          return false;
+      }
+      pending = nullptr;
+    }
+    return true;
+  };
+  using Count = std::pair<std::uint64_t, std::uint64_t>;
+  struct Cuts {
+    std::vector<std::vector<Step>> paths;
+    std::vector<Count> counts;
+  };
+  struct Encoded {
+    std::string wire;
+    Cuts cuts;
+    bool ok = false;
+    std::size_t depth = 0;
+  };
+  const auto encode = [&](const auto &map, std::size_t max_items) {
+    std::array<std::byte, 4096> storage{};
+    BoundedProtoWriter writer(storage);
+    EncodeBudget budget;
+    budget.max_items = max_items;
+    Encoded out;
+    budget.truncation = [](void *opaque, ::tracer::compat::span<const Step> path,
+                           std::uint64_t total, std::uint64_t captured) noexcept {
+      auto &cuts = *static_cast<Cuts *>(opaque);
+      cuts.paths.emplace_back(path.begin(), path.end());
+      cuts.counts.emplace_back(total, captured);
+      return true;
+    };
+    budget.truncation_context = &out.cuts;
+    // The record that holds the map is field 1 of the root.
+    check(budget.push({EncodeBudget::Selector::field_number, 1}), "path");
+    out.ok = encode_value(writer, 1, map, budget);
+    out.depth = budget.depth;
+    const auto wire = writer.finish();
+    out.wire.assign(reinterpret_cast<const char *>(wire.data()), wire.size());
+    return out;
+  };
+  const auto root_for = [&](const char *name, google::protobuf::DescriptorPool &pool) {
+    const auto built = build(name, CodecAccess::snapshot_members, SchemaMapKeys::any);
+    check(bool(built), std::string(name) + ": " + built.error);
+    return root_of(built, pool);
+  };
+  {
+    // A container key is one field 1 of the entry; an empty one is still there.
+    const std::map<std::vector<int>, int> vectors{{{}, 10}, {{1, 2}, 20}};
+    const auto out = encode(vectors, 100);
+    check(out.ok && out.depth == 0 && out.cuts.paths.empty(), "vector keys were not encoded");
+    const auto entries = walk(out.wire);
+    check(entries.size() == 2 && entries[0].field == 1 && entries[1].field == 1, "two entries");
+    const auto first = walk(entries[0].bytes), second = walk(entries[1].bytes);
+    check(numbered(first, 1).size() == 1 && numbered(first, 1)[0]->wire == 2 &&
+              numbered(first, 1)[0]->bytes.empty() && numbered(first, 2).size() == 1 &&
+              numbered(first, 2)[0]->number == zigzag(10),
+          "the empty key is not one empty message with its value");
+    check(numbered(second, 1).size() == 1 && numbered(second, 2).size() == 1 &&
+              numbered(second, 2)[0]->number == zigzag(20),
+          "the second entry has not one key and one value");
+    const auto elements = walk(numbered(second, 1)[0]->bytes);
+    check(elements.size() == 2 && elements[0].field == 1 && elements[0].number == zigzag(1) &&
+              elements[1].field == 1 && elements[1].number == zigzag(2),
+          "the key's elements are not the items of its message");
+
+    // The same, one container deeper.
+    const std::map<std::vector<std::vector<int>>, int> nested{{{{1}, {2, 3}}, 5}};
+    const auto deep = encode(nested, 100);
+    check(deep.ok && deep.depth == 0, "nested container key was not encoded");
+    const auto deep_entry = walk(walk(deep.wire)[0].bytes);
+    check(numbered(deep_entry, 1).size() == 1 && numbered(deep_entry, 2)[0]->number == zigzag(5),
+          "the nested key is not one field");
+    const auto outer = walk(numbered(deep_entry, 1)[0]->bytes);
+    check(outer.size() == 2 && outer[0].field == 1 && outer[1].field == 1, "the outer elements");
+    const auto inner = walk(outer[1].bytes);
+    check(inner.size() == 2 && inner[0].number == zigzag(2) && inner[1].number == zigzag(3),
+          "the inner elements");
+  }
+  {
+    const std::map<double, std::vector<int>> doubles{{1.5, {7, 8}}, {2.5, {}}};
+    const auto out = encode(doubles, 100);
+    check(out.ok && out.depth == 0, "double keys were not encoded");
+    const auto entries = walk(out.wire);
+    check(entries.size() == 2, "double entries");
+    const auto first = walk(entries[0].bytes), second = walk(entries[1].bytes);
+    check(numbered(first, 1).size() == 1 && numbered(first, 1)[0]->wire == 1 &&
+              numbered(first, 1)[0]->number == bits(1.5) && numbered(first, 2).size() == 2 &&
+              numbered(first, 2)[0]->number == zigzag(7) &&
+              numbered(first, 2)[1]->number == zigzag(8),
+          "the first double entry");
+    check(numbered(second, 1).size() == 1 && numbered(second, 1)[0]->number == bits(2.5) &&
+              numbered(second, 2).empty(),
+          "the second double entry");
+  }
+  {
+    // A disengaged optional key is no field 1: the entry reads the key as null.
+    const std::map<std::optional<int>, int> optionals{{std::nullopt, 1}, {5, 2}};
+    const auto out = encode(optionals, 100);
+    check(out.ok && out.depth == 0, "optional keys were not encoded");
+    const auto entries = walk(out.wire);
+    check(entries.size() == 2, "optional entries");
+    const auto none = walk(entries[0].bytes), some = walk(entries[1].bytes);
+    check(numbered(none, 1).empty() && numbered(none, 2).size() == 1 &&
+              numbered(none, 2)[0]->number == zigzag(1),
+          "the disengaged key");
+    check(numbered(some, 1).size() == 1 && numbered(some, 2)[0]->number == zigzag(2),
+          "the engaged key");
+    const auto value = walk(numbered(some, 1)[0]->bytes);
+    check(value.size() == 1 && value[0].field == 1 && value[0].number == zigzag(5),
+          "the engaged key is not a message with one value");
+
+    const std::map<std::pair<int, int>, std::vector<int>> pairs{{{1, 2}, {7, 8}}, {{3, 4}, {}}};
+    const auto pair_out = encode(pairs, 100);
+    check(pair_out.ok && pair_out.depth == 0, "pair keys were not encoded");
+    const auto pair_entries = walk(pair_out.wire);
+    check(pair_entries.size() == 2, "pair entries");
+    const auto pair_first = walk(pair_entries[0].bytes), pair_second = walk(pair_entries[1].bytes);
+    check(numbered(pair_first, 1).size() == 1 && numbered(pair_first, 2).size() == 2 &&
+              numbered(pair_second, 1).size() == 1 && numbered(pair_second, 2).empty(),
+          "pair entries have not one key");
+    const auto key = walk(numbered(pair_second, 1)[0]->bytes);
+    check(key.size() == 2 && key[0].field == 1 && key[0].number == zigzag(3) &&
+              key[1].field == 2 && key[1].number == zigzag(4),
+          "the pair key is not first and second");
+  }
+  // A cut is reported under a path the schema accepts. A key with a selector keeps its
+  // selector; any other key is selected by the position of the entry in this capture.
+  {
+    google::protobuf::DescriptorPool pool;
+    const std::map<double, std::vector<int>> doubles{{1.5, {1}}, {2.5, {1, 2, 3}}};
+    const auto out = encode(doubles, 2);
+    check(out.ok && out.cuts.paths.size() == 1 && out.cuts.counts[0] == Count{3, 2},
+          "the cut inside a mapped value");
+    check(text_of(out.cuts.paths[0]) == "f1/f1/i1/f2", "path of a cut in a double-keyed value: " +
+                                                           text_of(out.cuts.paths[0]));
+    check(valid_path(root_for("DoubleVector", pool), out.cuts.paths[0]),
+          "the schema refuses the path of a cut in a double-keyed value");
+  }
+  {
+    google::protobuf::DescriptorPool pool;
+    const std::map<std::vector<int>, int> vectors{{{0}, 1}, {{1, 2, 3}, 2}};
+    const auto out = encode(vectors, 2);
+    check(out.ok && out.cuts.paths.size() == 1 && out.cuts.counts[0] == Count{3, 2},
+          "the cut inside a container key");
+    check(text_of(out.cuts.paths[0]) == "f1/f1/i1/f1/f1",
+          "path of a cut in a container key: " + text_of(out.cuts.paths[0]));
+    check(valid_path(root_for("VectorKey", pool), out.cuts.paths[0]),
+          "the schema refuses the path of a cut in a container key");
+  }
+  {
+    google::protobuf::DescriptorPool pool;
+    const std::map<std::string, std::vector<int>> strings{{"a", {1}}, {"b", {1, 2, 3}}};
+    const auto out = encode(strings, 2);
+    check(out.ok && out.cuts.paths.size() == 1 && text_of(out.cuts.paths[0]) == "f1/f1/s:b/f2",
+          "a string key keeps its selector");
+    check(valid_path(root_for("StringVector", pool), out.cuts.paths[0]),
+          "the schema refuses the path of a cut in a string-keyed value");
+  }
+  {
+    google::protobuf::DescriptorPool pool;
+    const std::map<int, std::vector<int>> numbers{{4, {1}}, {5, {1, 2, 3}}};
+    const auto out = encode(numbers, 2);
+    check(out.ok && out.cuts.paths.size() == 1 && text_of(out.cuts.paths[0]) == "f1/f1/k5/f2",
+          "an integer key keeps its selector");
+    check(valid_path(root_for("IntVector", pool), out.cuts.paths[0]),
+          "the schema refuses the path of a cut in an integer-keyed value");
+  }
+  // A retained state keeps the scalar rule, with a reason that names the key.
+  for (const char *name : {"DoubleState", "RecordState"}) {
+    const auto state =
+        build_state_schema(context, *record(name), family(std::string("map_keys::") + name));
+    check(!state && state.error.rfind("unsupported map key type '", 0) == 0,
+          std::string(name) + " was accepted: " + state.error);
+  }
+  check(bool(build_state_schema(context, *record("ScalarState"),
+                                family("map_keys::ScalarState"))),
+        "a state with a string key is no longer accepted");
 }
 } // namespace
 
@@ -2086,9 +2669,22 @@ struct PartialAllocator { int keep = 1; std::basic_string<char, std::char_traits
     wide_check(wide_named(held, "hashed").kind == SchemaKind::unordered_set,
                "an unordered_set of wide strings is not a set");
     wide_compiles("Containers", access, SchemaBorrowedViews::reject);
-    // The map key is still a scalar (issue #173).
-    wide_expect(wide_error("WideKey", access), "unsupported non-scalar map key: by_text",
+    // A retained payload keys a map by a scalar; a value snapshot takes a wide string too.
+    wide_expect(wide_error("WideKey", access, SchemaBorrowedViews::allow),
+                "unsupported map key type 'std::u16string' (a retained context value keys a map "
+                "by an integer, bool, enumeration or std::string): by_text",
                 "a wide string map key");
+    {
+      SnapshotFieldSelection selection;
+      const auto keyed = build_payload_schema(
+          wide_context, wide_type("WideKey"), wide_family("wide_schema::WideKey"), {}, access,
+          selection, SchemaRecursion::reject, SchemaBorrowedViews::allow, SchemaMapKeys::any);
+      wide_check(bool(keyed), "a wide string map key was refused with the switch: " + keyed.error);
+      const auto &by_text = wide_named(wide_fields(keyed), "by_text");
+      wide_check(by_text.kind == SchemaKind::map && by_text.key != nullptr,
+                 "the wide string key lost its map");
+      wide_form(*by_text.key, "std::u16string");
+    }
     wide_expect(wide_error("TraitsString", access),
                 "unsupported string traits 'wide_schema::Traits<char>' (only std::char_traits is "
                 "captured): text",
@@ -2308,6 +2904,7 @@ struct PartialAllocator { int keep = 1; std::basic_string<char, std::char_traits
   verify_recursive_schema(arguments);
   verify_standard_value_schema(arguments);
   verify_standard_container_schema(arguments);
+  verify_map_key_schema(arguments);
   verify_context_schema_roundtrip();
   verify_partial_schema(arguments);
   verify_repeated_base_schema(arguments);

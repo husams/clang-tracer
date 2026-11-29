@@ -380,6 +380,25 @@ class Generator {
           }
           return true;
         }
+        // A pair and a tuple are records of their members (`first`, `second`, `item_N`).
+        if (simple == "pair" || simple == "tuple") {
+          const auto element = [&](const clang::TemplateArgument& argument) {
+            return argument.getKind() == clang::TemplateArgument::Type &&
+                   supported(argument.getAsType(), reason, depth + 1, waiting_for_field);
+          };
+          for (const auto& argument : args.asArray()) {
+            if (argument.getKind() == clang::TemplateArgument::Pack) {
+              for (const auto& packed : argument.pack_elements()) {
+                if (!element(packed)) {
+                  return false;
+                }
+              }
+            } else if (!element(argument)) {
+              return false;
+            }
+          }
+          return true;
+        }
         // Standard value types the structural codecs of event_value.hpp decode.
         const bool chrono = primary.find("chrono::") != std::string::npos;
         if (simple == "bitset") {

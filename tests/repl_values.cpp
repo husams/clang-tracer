@@ -7,9 +7,13 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include "events.hpp"
@@ -48,6 +52,20 @@ template <> struct EventRecord<repl_fixture::Record> {
         event_member("label", &repl_fixture::Record::label),
         event_member("location", &repl_fixture::Record::location),
         event_member("samples", &repl_fixture::Record::samples));
+  }
+};
+// A record used as a map key.
+struct MapKeyRecord {
+  int a = 0, b = 0;
+  bool operator<(const MapKeyRecord &other) const {
+    return a != other.a ? a < other.a : b < other.b;
+  }
+};
+template <> struct EventRecord<MapKeyRecord> {
+  static constexpr const char *type_name = "mk::Key";
+  static auto fields() {
+    return std::make_tuple(event_member("a", &MapKeyRecord::a),
+                           event_member("b", &MapKeyRecord::b));
   }
 };
 // Mappings over a record captured without one of its members.
@@ -1276,6 +1294,262 @@ void standard_values() {
                 "structural codecs are too eager");
 }
 
+
+// Maps whose key is not a scalar (issue #173): the entry reads as `key` and `value` whatever the
+// key is, a container key is a sequence, a disengaged optional key is null, and a malformed
+// entry is refused.
+void map_key_values() {
+  using FD = google::protobuf::FieldDescriptorProto;
+  google::protobuf::FileDescriptorSet files;
+  auto *file = files.add_file();
+  file->set_name("map_key_snapshot.proto");
+  file->set_package("repl.mapkey");
+  file->set_syntax("proto3");
+  const auto field = [](auto *message, const char *name, int number, FD::Type type,
+                        bool repeated = false, const char *target = "") {
+    auto *f = message->add_field();
+    f->set_name(name);
+    f->set_number(number);
+    f->set_type(type);
+    f->set_label(repeated ? FD::LABEL_REPEATED : FD::LABEL_OPTIONAL);
+    if (*target)
+      f->set_type_name(target);
+  };
+  const auto message = [&](const char *name) {
+    auto *m = file->add_message_type();
+    m->set_name(name);
+    return m;
+  };
+  const auto entry = [&](const char *name, FD::Type key, const char *key_type, FD::Type value,
+                         const char *value_type = "") {
+    auto *m = message(name);
+    field(m, "key", 1, key, false, key_type);
+    field(m, "value", 2, value, false, value_type);
+  };
+  {
+    auto *key = message("Key");
+    field(key, "a", 1, FD::TYPE_SINT32);
+    field(key, "b", 2, FD::TYPE_SINT32);
+  }
+  field(message("Ints"), "items", 1, FD::TYPE_SINT32, true);
+  field(message("Rows"), "items", 1, FD::TYPE_MESSAGE, true, ".repl.mapkey.Ints");
+  field(message("Maybe"), "value", 1, FD::TYPE_SINT32);
+  {
+    auto *pair = message("Pair");
+    field(pair, "first", 1, FD::TYPE_SINT32);
+    field(pair, "second", 2, FD::TYPE_SINT32);
+    auto *tuple = message("Tuple");
+    field(tuple, "item_0", 1, FD::TYPE_SINT32);
+    field(tuple, "item_1", 2, FD::TYPE_STRING);
+  }
+  entry("RecordEntry", FD::TYPE_MESSAGE, ".repl.mapkey.Key", FD::TYPE_SINT32);
+  entry("DoubleEntry", FD::TYPE_DOUBLE, "", FD::TYPE_SINT32);
+  entry("VectorEntry", FD::TYPE_MESSAGE, ".repl.mapkey.Ints", FD::TYPE_SINT32);
+  entry("NestedEntry", FD::TYPE_MESSAGE, ".repl.mapkey.Rows", FD::TYPE_SINT32);
+  entry("OptionalEntry", FD::TYPE_MESSAGE, ".repl.mapkey.Maybe", FD::TYPE_SINT32);
+  entry("PairEntry", FD::TYPE_MESSAGE, ".repl.mapkey.Pair", FD::TYPE_SINT32);
+  entry("TupleEntry", FD::TYPE_MESSAGE, ".repl.mapkey.Tuple", FD::TYPE_SINT32);
+  entry("HashedEntry", FD::TYPE_MESSAGE, ".repl.mapkey.Maybe", FD::TYPE_STRING);
+  auto *holder = message("Holder");
+  const std::pair<const char *, const char *> maps[] = {
+      {"rec", "RecordEntry"},     {"dbl", "DoubleEntry"},   {"vec", "VectorEntry"},
+      {"nested", "NestedEntry"},  {"opt", "OptionalEntry"}, {"pair", "PairEntry"},
+      {"tuple", "TupleEntry"},    {"hashed", "HashedEntry"}};
+  for (std::size_t i = 0; i < std::size(maps); ++i)
+    field(holder, maps[i].first, static_cast<int>(i + 1), FD::TYPE_MESSAGE, true,
+          (std::string(".repl.mapkey.") + maps[i].second).c_str());
+  field(message("Root"), "value", 1, FD::TYPE_MESSAGE, false, ".repl.mapkey.Holder");
+
+  const auto varint = [](std::uint64_t v) {
+    std::string out;
+    for (; v >= 0x80; v >>= 7)
+      out.push_back(static_cast<char>(v | 0x80));
+    out.push_back(static_cast<char>(v));
+    return out;
+  };
+  const auto zigzag = [](std::int64_t v) {
+    return (static_cast<std::uint64_t>(v) << 1) ^ static_cast<std::uint64_t>(v >> 63);
+  };
+  const auto tag = [&](unsigned number, unsigned wire) { return varint(number << 3 | wire); };
+  const auto number = [&](unsigned field_number, std::int64_t v) {
+    return tag(field_number, 0) + varint(zigzag(v));
+  };
+  const auto body = [&](unsigned field_number, const std::string &bytes) {
+    return tag(field_number, 2) + varint(bytes.size()) + bytes;
+  };
+  const auto real = [&](unsigned field_number, double v) {
+    std::string out = tag(field_number, 1);
+    out.append(reinterpret_cast<const char *>(&v), sizeof(v));
+    return out;
+  };
+  const auto ints = [&](std::initializer_list<int> values) {
+    std::string out;
+    for (const int v : values)
+      out += number(1, v);
+    return out;
+  };
+  const auto value_of = [&](int v) { return number(2, v); };
+  const auto text_of = [&](const char *v) { return body(2, v); };
+
+  const auto make = [&](const std::string &payload) {
+    clangtracer::context::v1::ValueSnapshot captured;
+    captured.set_cpp_type("mk::Holder");
+    captured.set_root_type("repl.mapkey.Root");
+    captured.set_descriptor_set(files.SerializeAsString());
+    captured.set_payload(payload);
+    captured.set_status(clangtracer::context::v1::ValueSnapshot::COMPLETE);
+    for (const char *role :
+         {"1.1=map", "1.2=map", "1.3=map", "1.3/key=vector", "1.4=map", "1.4/key=vector",
+          "1.4/key/value=vector", "1.5=map", "1.5/key=optional", "1.6=map", "1.7=map",
+          "1.8=unordered_map", "1.8/key=optional"})
+      captured.add_container_roles(role);
+    captured.add_record_types("repl.mapkey.Key=mk::Key");
+    return captured;
+  };
+  const auto read = [&](const std::string &payload) {
+    api::TraceEvent event;
+    auto *argument = event.add_arguments();
+    argument->set_type(api::OBJECT);
+    argument->set_unsigned_value(1);
+    *argument->mutable_snapshot() = make(payload);
+    return snapshot(event).argument_snapshot(0);
+  };
+  // The text of the error a call throws, or empty.
+  const auto thrown = [](auto call) -> std::string {
+    try {
+      call();
+    } catch (const std::exception &error) {
+      return error.what();
+    }
+    return {};
+  };
+  // The maps of the holder, as field 1 of the record (field `index` of the holder).
+  const auto holder_of = [&](const std::string &maps_bytes) { return body(1, maps_bytes); };
+  const auto entry_of = [&](unsigned index, const std::string &key, const std::string &value) {
+    return body(index, key + value);
+  };
+
+  const std::string payload = holder_of(
+      // rec: two record keys
+      entry_of(1, body(1, number(1, 1) + number(2, 2)), value_of(10)) +
+      entry_of(1, body(1, number(1, 3) + number(2, 4)), value_of(20)) +
+      // dbl
+      entry_of(2, real(1, 1.5), value_of(30)) + entry_of(2, real(1, -2.25), value_of(40)) +
+      // vec: an empty key, then two elements
+      entry_of(3, body(1, ""), value_of(50)) + entry_of(3, body(1, ints({7, 8})), value_of(60)) +
+      // nested: {{1}, {2, 3}}
+      entry_of(4, body(1, body(1, ints({1})) + body(1, ints({2, 3}))), value_of(70)) +
+      // opt: disengaged, then engaged
+      entry_of(5, "", value_of(80)) + entry_of(5, body(1, number(1, 9)), value_of(90)) +
+      // pair and tuple
+      entry_of(6, body(1, number(1, 5) + number(2, 6)), value_of(100)) +
+      entry_of(7, body(1, number(1, 7) + body(2, "seven")), value_of(110)) +
+      // hashed: disengaged and engaged keys with text values
+      entry_of(8, "", text_of("none")) + entry_of(8, body(1, number(1, 4)), text_of("four")));
+  const auto root = read(payload);
+  require(!root.is_partial(), "a snapshot with non-scalar map keys is complete");
+
+  const auto &records = root.field("rec").elements();
+  require(records.size() == 2 && records[0].field("key").field("a").as<int>() == 1 &&
+              records[0].field("key").field("b").as<int>() == 2 &&
+              records[0].field("value").as<int>() == 10 &&
+              records[1].field("key").field("a").as<int>() == 3 &&
+              records[1].field("value").as<int>() == 20,
+          "a record key reads as the record");
+  const auto by_record = root.field("rec").as<std::map<MapKeyRecord, int>>();
+  require(by_record.size() == 2 && by_record.at({1, 2}) == 10 && by_record.at({3, 4}) == 20,
+          "a record key converts to its type");
+
+  const auto &doubles = root.field("dbl").elements();
+  require(doubles.size() == 2 && doubles[0].field("key").as<double>() == 1.5 &&
+              doubles[1].field("key").as<double>() == -2.25 &&
+              doubles[1].field("value").as<int>() == 40,
+          "a floating-point key reads as a number");
+  const auto by_double = root.field("dbl").as<std::map<double, int>>();
+  require(by_double.size() == 2 && by_double.at(1.5) == 30 && by_double.at(-2.25) == 40,
+          "a double key converts");
+  require((root.field("dbl").as<std::map<float, int>>().at(1.5F) == 30),
+          "a double key converts to a float key");
+
+  const auto &vectors = root.field("vec").elements();
+  require(vectors.size() == 2 && vectors[0].field("key").elements().empty() &&
+              vectors[1].field("key").elements().size() == 2 &&
+              vectors[1].field("key").at(1).as<int>() == 8 &&
+              vectors[1].field("value").as<int>() == 60,
+          "a container key reads as a sequence, an empty one as an empty sequence");
+  require(!vectors[0].field("key").is_null(), "an empty container key is not null");
+  const auto by_vector = root.field("vec").as<std::map<std::vector<int>, int>>();
+  require(by_vector.size() == 2 && by_vector.at({}) == 50 && by_vector.at({7, 8}) == 60,
+          "a container key converts, the empty one too");
+
+  const auto by_nested = root.field("nested").as<std::map<std::vector<std::vector<int>>, int>>();
+  require(by_nested.size() == 1 &&
+              by_nested.at(std::vector<std::vector<int>>{{1}, {2, 3}}) == 70,
+          "a container key of containers converts");
+  require(root.field("nested").at(0).field("key").at(1).at(0).as<int>() == 2,
+          "a container key of containers reads as nested sequences");
+
+  const auto &optionals = root.field("opt").elements();
+  require(optionals.size() == 2 && optionals[0].field("key").is_null() &&
+              optionals[0].field("value").as<int>() == 80 &&
+              optionals[1].field("key").as<int>() == 9 &&
+              optionals[1].field("value").as<int>() == 90,
+          "a disengaged optional key reads as null and an engaged one as its value");
+  const auto by_optional = root.field("opt").as<std::map<std::optional<int>, int>>();
+  require(by_optional.size() == 2 && by_optional.at(std::nullopt) == 80 &&
+              by_optional.at(9) == 90,
+          "an optional key converts, the disengaged one too");
+  const auto hashed =
+      root.field("hashed").as<std::unordered_map<std::optional<int>, std::string>>();
+  require(hashed.size() == 2 && hashed.at(std::nullopt) == "none" && hashed.at(4) == "four",
+          "an unordered map with optional keys converts");
+
+  require(root.field("pair").at(0).field("key").field("second").as<int>() == 6,
+          "a pair key reads as first and second");
+  const auto by_pair = root.field("pair").as<std::map<std::pair<int, int>, int>>();
+  require(by_pair.size() == 1 && by_pair.at({5, 6}) == 100, "a pair key converts");
+  const auto by_tuple = root.field("tuple").as<std::map<std::tuple<int, std::string>, int>>();
+  require(by_tuple.size() == 1 && by_tuple.at(std::make_tuple(7, std::string("seven"))) == 110,
+          "a tuple key converts");
+  require(root.field("pair").at(0).field("key").as<std::pair<int, int>>() ==
+              std::make_pair(5, 6) &&
+              root.field("tuple").at(0).field("key").as<std::tuple<int, std::string>>() ==
+                  std::make_tuple(7, std::string("seven")),
+          "a pair and a tuple convert by themselves");
+  require(thrown([&] { (void)root.field("pair").at(0).field("key").as<std::tuple<int, int>>(); })
+              .find("item_0") != std::string::npos,
+          "a tuple is not read from the members of a pair");
+
+  // The same key twice is refused, whatever the key is.
+  const auto twice = read(holder_of(entry_of(2, real(1, 1.5), value_of(1)) +
+                                    entry_of(2, real(1, 1.5), value_of(2)) +
+                                    entry_of(3, body(1, ints({1})), value_of(1)) +
+                                    entry_of(3, body(1, ints({1})), value_of(2))));
+  require(thrown([&] { (void)twice.field("dbl").as<std::map<double, int>>(); })
+                  .find("duplicate event map key") != std::string::npos &&
+              thrown([&] { (void)twice.field("vec").as<std::map<std::vector<int>, int>>(); })
+                  .find("duplicate event map key") != std::string::npos,
+          "duplicate keys are refused");
+
+  // Malformed entries are refused when the snapshot is read.
+  const auto refused = [&](const std::string &maps_bytes, const char *reason, const char *what) {
+    const auto text = thrown([&] { (void)read(holder_of(maps_bytes)); });
+    require(text.find(reason) != std::string::npos, what);
+  };
+  refused(entry_of(3, body(1, ints({1})) + body(1, ints({2})), value_of(1)),
+          "duplicate singular snapshot field", "a container key written as two fields");
+  refused(entry_of(1, "", value_of(1)), "event snapshot is missing field: key",
+          "an entry without its key");
+  refused(entry_of(3, "", value_of(1)), "event snapshot is missing field: key",
+          "an entry without a container key");
+  refused(entry_of(3, body(1, tag(1, 5) + std::string(4, '\0')), value_of(1)),
+          "snapshot field has the wrong wire type", "a wrapper with elements of the wrong type");
+  refused(entry_of(2, body(1, "x"), value_of(1)), "snapshot field has the wrong wire type",
+          "a floating-point key written as a message");
+  refused(entry_of(5, body(1, number(1, 1)) + body(1, number(1, 2)), value_of(1)),
+          "duplicate singular snapshot field", "an optional key written twice");
+}
+
 int main() {
   try {
     standard_values();
@@ -1286,6 +1560,7 @@ int main() {
     complex_values();
     abi_values();
     wide_string_values();
+    map_key_values();
     std::cout << "typed event value checks passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
