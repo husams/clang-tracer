@@ -491,7 +491,8 @@ PreparedSnapshots prepare_snapshot_roots(
           if (!inner) {
             inner = type.getCanonicalType()->getAsCXXRecordDecl();
             inner = inner ? inner->getDefinition() : nullptr;
-            if (inner && (inner->isInStdNamespace() || inner->isUnion() || inner->isDependentType()))
+            if (inner && (inner->isInStdNamespace() || inner->isUnion() || inner->isDependentType() ||
+                          !snapshot_members::plain_named(inner)))
               inner = nullptr;
           }
           if (inner && nesting < limits.nested_depth) {

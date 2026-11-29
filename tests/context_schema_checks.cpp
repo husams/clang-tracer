@@ -75,6 +75,7 @@ struct Two    { Raw one; int keep = 1; Raw two; };
 struct Nothing { Raw only; };
 struct Nested { int tag = 4; Middle inner; };
 struct Anons { struct { int a; float b; }; struct { int c; float d; }; struct { int e; float f; }; int g = 9; };
+struct AnonMutex { struct { int a = 1; Raw m; int b = 2; }; int z = 3; };
 struct Bits { int : 3; int : 4; int : 5; int x = 1; };
 struct Base { Raw m; };
 struct Derived : Base { int m = 6; };
@@ -111,8 +112,14 @@ struct Tree { int v = 1; Raw m; std::vector<Tree> kids; };
     };
     const bool direct = access == CodecAccess::public_members;
     const std::vector<Naming> naming{
-        {"Anons", {"g"},
-         {"(anonymous struct #1)", "(anonymous struct #2)", "(anonymous struct #3)"}},
+        // A retained state leaves them out; a snapshot captures each as a message of its own.
+        {"Anons",
+         direct ? std::vector<std::string>{"g"}
+                : std::vector<std::string>{"__anonymous_struct_0", "__anonymous_struct_1",
+                                           "__anonymous_struct_2", "g"},
+         direct ? std::vector<std::string>{"(anonymous struct #1)", "(anonymous struct #2)",
+                                           "(anonymous struct #3)"}
+                : std::vector<std::string>{}},
         // An unnamed bit-field is only left out when members are read publicly.
         {"Bits", {"x"},
          direct ? std::vector<std::string>{"(unnamed bit-field #1)", "(unnamed bit-field #2)",
@@ -160,7 +167,7 @@ struct Tree { int v = 1; Raw m; std::vector<Tree> kids; };
         if (name == "Both")
           assert(item.owner + "::lock" == item.name);
         if (name == "Anons")
-          assert(item.owner == "partial::Anons");
+          assert(direct && item.owner == "partial::Anons");
       }
       const auto codec = render_payload_codec_source(ast->getASTContext(), type, access, selection);
       if (!codec)
@@ -171,6 +178,47 @@ struct Tree { int v = 1; Raw m; std::vector<Tree> kids; };
       if (!codec_ast || codec_ast->getDiagnostics().hasErrorOccurred())
         throw std::runtime_error("generated partial naming codec did not compile");
     }
+  }
+  {
+    // A member left out of an anonymous struct is left out of its message, whose members are
+    // numbered from 1 again; the codec skips the number inside the nested message.
+    SchemaRecordFinder finder;
+    finder.name = "partial::AnonMutex";
+    finder.TraverseDecl(ast->getASTContext().getTranslationUnitDecl());
+    assert(finder.record);
+    const auto type = clang::QualType(finder.record->getTypeForDecl(), 0);
+    StateFamilyKey family;
+    family.source_lineage_id[0] = 0x55;
+    family.cpp_state_type = finder.name;
+    family.cpp_scope_type = "partial::Scope";
+    CapturePlan plan;
+    SnapshotFieldSelection selection;
+    selection.plan = &plan;
+    const auto schema = build_payload_schema(ast->getASTContext(), type, family, {},
+                                             CodecAccess::snapshot_members, selection);
+    if (!schema)
+      throw std::runtime_error("anonymous struct partial schema failed: " + schema.error);
+    const auto &outer = *schema.record->root->fields[0].message;
+    if (outer.fields.size() != 2 || outer.fields[0].name != "__anonymous_struct_0" ||
+        outer.fields[0].number != 1 || outer.fields[1].name != "z" || outer.fields[1].number != 2 ||
+        !outer.unavailable.empty())
+      throw std::runtime_error("anonymous struct owner has unexpected members");
+    const auto &inner = *outer.fields[0].message;
+    if (inner.cpp_type != "partial::AnonMutex::(anonymous struct #0)" || inner.fields.size() != 2 ||
+        inner.fields[0].number != 1 || inner.fields[1].name != "b" || inner.fields[1].number != 3 ||
+        inner.unavailable.size() != 1 || inner.unavailable[0].name != "m" ||
+        inner.unavailable[0].number != 2 ||
+        inner.unavailable[0].owner != "partial::AnonMutex::(anonymous struct #0)")
+      throw std::runtime_error("anonymous struct message has unexpected members");
+    const auto codec = render_payload_codec_source(ast->getASTContext(), type,
+                                                   CodecAccess::snapshot_members, selection);
+    if (!codec || codec.source.find("++field_number_0;") == std::string::npos)
+      throw std::runtime_error("anonymous struct codec does not skip the member: " + codec.error);
+    auto codec_ast = clang::tooling::buildASTFromCodeWithArgs(
+        "#include \"context_codec.hpp\"\n" + source + codec.source, arguments,
+        "partial-anonymous-codec-fixture.cc");
+    if (!codec_ast || codec_ast->getDiagnostics().hasErrorOccurred())
+      throw std::runtime_error("generated anonymous struct codec did not compile");
   }
   // A record that contains itself is partial at every level: the inner occurrence refers
   // back to the one message, which lists the member left out and keeps its numbers.
@@ -1647,21 +1695,48 @@ struct ViewList : tracer::shared_state<ViewScope> { std::vector<std::string_view
   // Without a capture plan a member that the generated codec cannot spell fails the value,
   // so that code generation never produces a codec that does not compile (#182). A standard
   // record is walked first, so that what is wrong with it is what is reported.
-  auto capture_ast = clang::tooling::buildASTFromCodeWithArgs(R"cpp(
+  const std::string capture_source = R"cpp(
+#include <memory>
+#include <optional>
 #include <system_error>
 #include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
 struct WithThread { std::thread worker; };
 struct WithErrorCode { int head; std::error_code code; };
 struct Outer { int head; WithThread inner; };
 struct WithUnnamed { struct { int x; } inner; };
 struct WithUnnamedArray { struct { int x; } items[2]; };
+struct TwoUnnamed { struct { int p; } first; struct { int q; } second; };
+struct SharedUnnamed { struct { int s; } a, b[2]; };
+class PrivateUnnamed { struct { int h; } hidden_; public: int pub; };
+struct EnclosedNamed { struct { struct In { int v; } in; } outer; };
+struct NestedUnnamed { struct { struct { int z; } deep; int y; } mid; };
+struct AnonymousGroup { struct { int a; float b; }; int tail; };
+struct HiddenAnonymous { private: struct { int hid; int bits : 3; int &ref; }; public: int vis; };
+struct InAnonymous { struct { struct { int w; } deep; int k; }; int tail; };
+struct PointerOnly { struct { int x; } *p; std::unique_ptr<std::remove_pointer_t<decltype(p)>> owned; };
+struct Receiver : std::remove_pointer_t<decltype(PointerOnly::p)> { int w; };
+struct B2 { int b; };
+struct AnonBase { struct : B2 { int x; }; int tail; };
+struct TwoEnums { enum E { zero_a, x = 1 }; E own = x; struct { enum E { zero_b, y = 7 } e = y; } u; };
+struct TwoIn { struct In { int a; }; std::pair<In, int> p1;
+               struct { struct In { double d; long l; }; std::pair<In, int> p2; } u; };
+struct Shapes { struct { int x; } a, *p; std::vector<decltype(a)> v; std::pair<decltype(a), int> pr;
+                std::optional<decltype(a)> o; };
+struct EnumBits { int a; struct { enum E { p, q } e : 2; } u; };
+struct EnumPrivateBits { int a; class { enum E { p, q }; public: E e : 2; } u; };
+struct UnionOwner { union { struct { int a; } s; int i; }; int tail; };
 typedef struct { int y; } Named;
 struct WithNamed { Named named; };
 struct WithAnonymousEnumBits { enum { p, q } anon_ : 2; };
 class WithPrivateType { struct Inner { int a; }; Inner inner_; public: int pub; };
 struct PlainRecord { int a; };
 struct JsonNames { int count; int count_; int plain; int fooBar; int foo_bar; int field_9; };
-)cpp", arguments, "capture-install-fixture.cc");
+)cpp";
+  auto capture_ast = clang::tooling::buildASTFromCodeWithArgs(capture_source, arguments,
+                                                              "capture-install-fixture.cc");
   if (!capture_ast || capture_ast->getDiagnostics().hasErrorOccurred())
     throw std::runtime_error("capture install fixture failed to parse");
   auto &capture_context = capture_ast->getASTContext();
@@ -1684,7 +1759,8 @@ struct JsonNames { int count; int count_; int plain; int fooBar; int foo_bar; in
   for (const auto access : {CodecAccess::public_members, CodecAccess::snapshot_members}) {
     expect_codec_error("WithThread", access, "unsupported standard type: std::thread");
     expect_codec_error("Outer", access, "unsupported standard type: std::thread");
-    expect_codec_error("WithUnnamed", access, unnamed_record);
+    if (access == CodecAccess::public_members)
+      expect_codec_error("WithUnnamed", access, unnamed_record);
     // A record that a typedef names for linkage has a spelling, so it is still captured.
     const auto named = capture_codec("WithNamed", access);
     if (!named)
@@ -1696,10 +1772,299 @@ struct JsonNames { int count; int count_; int plain; int fooBar; int foo_bar; in
     if (!code || code.source.find("struct Codec<::std::error_code>") == std::string::npos)
       throw std::runtime_error("std::error_code member has no codec: " + code.error);
   }
-  expect_codec_error("WithUnnamedArray", CodecAccess::snapshot_members, unnamed_record);
+  // A retained state has no arrays; the unnamed record is not what it is refused for.
+  if (capture_codec("WithUnnamedArray", CodecAccess::public_members))
+    throw std::runtime_error("a retained state took an array of unnamed structs");
   // No source can spell the enumeration of such a bit-field.
   expect_codec_error("WithAnonymousEnumBits", CodecAccess::snapshot_members,
                      "bit-field of an unnamed enumeration cannot be captured: anon_");
+  // A snapshot names an unnamed record through the member that declares it (#171).
+  const auto find_record = [&](const char *name) {
+    SchemaRecordFinder finder;
+    finder.name = name;
+    finder.TraverseDecl(capture_context.getTranslationUnitDecl());
+    if (!finder.record)
+      throw std::runtime_error(std::string("capture fixture record is absent: ") + name);
+    return finder.record;
+  };
+  const auto member_type = [&](const char *owner, const char *member) {
+    for (const auto *field : find_record(owner)->fields())
+      if (field->getName() == member)
+        return field->getType();
+    throw std::runtime_error(std::string("capture fixture member is absent: ") + member);
+  };
+  const auto capture_schema = [&](const char *name, clang::QualType type = {}) {
+    if (type.isNull())
+      type = clang::QualType(find_record(name)->getTypeForDecl(), 0);
+    StateFamilyKey family;
+    family.source_lineage_id[0] = 0x62;
+    family.cpp_state_type = name;
+    family.cpp_scope_type = "tracer::EventValueSnapshot";
+    return build_payload_schema(capture_context, type, family, {}, CodecAccess::snapshot_members);
+  };
+  // The root message of a payload schema is a wrapper that holds the value.
+  const auto value_message = [](const SchemaResult &schema) {
+    return schema.record->root->fields.at(0).record();
+  };
+  const auto find_field = [](const SchemaMessage &message, const std::string &name) {
+    for (const auto &field : message.fields)
+      if (field.name == name)
+        return &field;
+    throw std::runtime_error("schema field is absent: " + name);
+  };
+  const auto expect_unnamed_error = [&](const char *name) {
+    const auto codec = capture_codec(name, CodecAccess::snapshot_members);
+    const auto schema = capture_schema(name);
+    if (codec || schema || codec.error != unnamed_record || schema.error != unnamed_record)
+      throw std::runtime_error(std::string(name) + " was not refused as unnamed: '" +
+                               codec.error + "' / '" + schema.error + "'");
+  };
+  // Every name a reader sees, with no source location in it.
+  const auto expect_no_locations = [](const SchemaResult &schema) {
+    std::unordered_set<const SchemaMessage *> seen;
+    const auto check = [](const std::string &text) {
+      if (text.find(" at ") != std::string::npos || text.find(".cc") != std::string::npos)
+        throw std::runtime_error("a source location is in the schema: " + text);
+    };
+    std::function<void(const SchemaMessage &)> message;
+    std::function<void(const SchemaField &)> field;
+    field = [&](const SchemaField &item) {
+      check(item.cpp_type);
+      check(item.enum_name);
+      if (const auto record = item.record())
+        message(*record);
+      if (item.value)
+        field(*item.value);
+      if (item.key)
+        field(*item.key);
+    };
+    message = [&](const SchemaMessage &item) {
+      if (!seen.insert(&item).second)
+        return;
+      check(item.cpp_type);
+      for (const auto &member : item.fields)
+        field(member);
+      for (const auto &left_out : item.unavailable) {
+        check(left_out.cpp_type);
+        check(left_out.owner);
+      }
+    };
+    message(*schema.record->root);
+  };
+  for (const char *name :
+       {"WithUnnamed", "WithUnnamedArray", "TwoUnnamed", "SharedUnnamed", "PrivateUnnamed",
+        "EnclosedNamed", "NestedUnnamed", "AnonymousGroup", "HiddenAnonymous", "InAnonymous", "Shapes",
+        "TwoEnums", "TwoIn", "EnumBits"}) {
+    const auto codec = capture_codec(name, CodecAccess::snapshot_members);
+    if (!codec)
+      throw std::runtime_error(std::string("a record with an unnamed member was not captured: ") +
+                               name + ": " + codec.error);
+    // Nothing in the generated code spells what has no spelling.
+    for (const char *unspellable :
+         {"(unnamed struct", "(unnamed class", "(anonymous struct", "(anonymous class"})
+      if (codec.source.find(unspellable) != std::string::npos)
+        throw std::runtime_error(std::string("generated code spells an unnamed type: ") + name);
+    const auto schema = capture_schema(name);
+    if (!schema)
+      throw std::runtime_error(std::string("no schema for a record with an unnamed member: ") +
+                               name + ": " + schema.error);
+    expect_no_locations(schema);
+    // The generated code compiles: every name it spells is one the language has.
+    auto codec_ast = clang::tooling::buildASTFromCodeWithArgs(
+        "#include \"context_codec.hpp\"\n" + capture_source + codec.source, arguments,
+        "capture-unnamed-codec-fixture.cc");
+    if (!codec_ast || codec_ast->getDiagnostics().hasErrorOccurred())
+      throw std::runtime_error(std::string("the codec of a record with an unnamed member did not "
+                                           "compile: ") + name);
+    // Public members keep refusing the record: a retained state is named by its own members.
+    if (capture_codec(name, CodecAccess::public_members))
+      throw std::runtime_error(std::string("a retained state took an unnamed member: ") + name);
+  }
+  {
+    const auto codec = capture_codec("WithUnnamed", CodecAccess::snapshot_members);
+    if (codec.source.find("MemberRecord<decltype(member(MemberTag") == std::string::npos)
+      throw std::runtime_error("an unnamed member type is not named through the member");
+    const auto schema = capture_schema("WithUnnamed");
+    const auto inner = find_field(*value_message(schema), "inner");
+    if (inner->kind != SchemaKind::message ||
+        inner->record()->cpp_type != "WithUnnamed::(unnamed struct inner)" ||
+        inner->record()->fields.size() != 1 || inner->record()->fields[0].name != "x")
+      throw std::runtime_error("an unnamed struct member is not a message with its members");
+  }
+  {
+    // One message each; the name of the member that declares the record tells them apart.
+    const auto schema = capture_schema("TwoUnnamed");
+    const auto first = find_field(*value_message(schema), "first")->record();
+    const auto second = find_field(*value_message(schema), "second")->record();
+    if (first->cpp_type == second->cpp_type ||
+        first->cpp_type != "TwoUnnamed::(unnamed struct first)" ||
+        second->cpp_type != "TwoUnnamed::(unnamed struct second)" ||
+        ident_for_test(first->cpp_type) == ident_for_test(second->cpp_type))
+      throw std::runtime_error("two unnamed structs of one record share a message name");
+    // `struct {...} a, b[2];` is one record, named by the first declarator.
+    const auto shared = capture_schema("SharedUnnamed");
+    const auto *a = find_field(*value_message(shared), "a");
+    const auto *b = find_field(*value_message(shared), "b");
+    if (a->record() != b->value->record() || b->fixed_count != 2 ||
+        a->record()->cpp_type != "SharedUnnamed::(unnamed struct a)")
+      throw std::runtime_error("declarators of one unnamed struct are not one message");
+  }
+  {
+    const auto schema = capture_schema("PrivateUnnamed");
+    const auto *hidden = find_field(*value_message(schema), "hidden_");
+    if (hidden->kind != SchemaKind::message || hidden->record()->fields.size() != 1)
+      throw std::runtime_error("a private unnamed struct member is not described");
+    const auto codec = capture_codec("PrivateUnnamed", CodecAccess::snapshot_members);
+    if (codec.source.find("member(snapshot_access::Tag") == std::string::npos)
+      throw std::runtime_error("a private unnamed struct member is read without the grant");
+  }
+  {
+    const auto schema = capture_schema("EnclosedNamed");
+    const auto inner = find_field(*find_field(*value_message(schema), "outer")->record(), "in");
+    if (inner->record()->cpp_type != "EnclosedNamed::(unnamed struct outer)::In")
+      throw std::runtime_error("a record named inside an unnamed one is called " +
+                               inner->record()->cpp_type);
+    const auto codec = capture_codec("EnclosedNamed", CodecAccess::snapshot_members);
+    if (codec.source.find("::In>") == std::string::npos)
+      throw std::runtime_error("a record inside an unnamed one is not named through it");
+    const auto nested = capture_schema("NestedUnnamed");
+    const auto deep = find_field(*find_field(*value_message(nested), "mid")->record(), "deep");
+    if (deep->record()->cpp_type !=
+        "NestedUnnamed::(unnamed struct mid)::(unnamed struct deep)")
+      throw std::runtime_error("an unnamed struct in an unnamed struct is called " +
+                               deep->record()->cpp_type);
+  }
+  {
+    // An anonymous struct is a message of its own in its owner, under a field of its own.
+    const auto schema = capture_schema("AnonymousGroup");
+    const auto *group = find_field(*value_message(schema), "__anonymous_struct_0");
+    if (group->number != 1 || group->kind != SchemaKind::message ||
+        group->record()->cpp_type != "AnonymousGroup::(anonymous struct #0)" ||
+        group->record()->fields.size() != 2 || group->record()->fields[0].name != "a" ||
+        group->record()->fields[1].number != 2 || find_field(*value_message(schema), "tail")->number != 2)
+      throw std::runtime_error("an anonymous struct is not a numbered message of its owner");
+    const auto codec = capture_codec("AnonymousGroup", CodecAccess::snapshot_members);
+    if (codec.source.find("anonymous_ok_") == std::string::npos ||
+        codec.source.find("Codec<::AnonymousGroup::") != std::string::npos)
+      throw std::runtime_error("an anonymous struct is not encoded in place by its owner");
+    // An unnamed struct declared inside an anonymous struct is named through the member that
+    // declares it, which is a member of the record around both.
+    const auto in_anonymous = capture_schema("InAnonymous");
+    const auto *around = find_field(*value_message(in_anonymous), "__anonymous_struct_0");
+    if (find_field(*around->record(), "deep")->record()->cpp_type !=
+        "InAnonymous::(anonymous struct #0)::(unnamed struct deep)")
+      throw std::runtime_error("an unnamed struct in an anonymous struct is called " +
+                               find_field(*around->record(), "deep")->record()->cpp_type);
+    // The bit-field and the reference sit at their offset in the owner; the hidden struct is
+    // read through the grants of the record around it.
+    const auto hidden = capture_codec("HiddenAnonymous", CodecAccess::snapshot_members);
+    if (hidden.source.find("member(snapshot_access::Tag") == std::string::npos ||
+        hidden.source.find("snapshot_access::bit_field<int>") == std::string::npos ||
+        hidden.source.find("snapshot_access::reference_address") == std::string::npos)
+      throw std::runtime_error("members of a private anonymous struct are not read: " +
+                               hidden.source);
+  }
+  {
+    // An enumeration declared in a record with no plain name is a type of its own: Clang spells
+    // it `S::E` like the one of the record around it, and the two must not share a descriptor.
+    const auto schema = capture_schema("TwoEnums");
+    const auto *own = find_field(*value_message(schema), "own");
+    const auto *inner = find_field(*find_field(*value_message(schema), "u")->record(), "e");
+    if (own->enum_name != "enum TwoEnums::E" ||
+        inner->enum_name != "TwoEnums::(unnamed struct u)::E" ||
+        own->enum_values.size() != 2 || own->enum_values[1].second != 1 ||
+        inner->enum_values.size() != 2 || inner->enum_values[1].second != 7)
+      throw std::runtime_error("two enumerations of one name were not told apart: " +
+                               own->enum_name + " / " + inner->enum_name);
+    google::protobuf::FileDescriptorSet descriptors;
+    std::size_t enumerations = 0;
+    if (!descriptors.ParseFromString(schema.record->descriptor_set))
+      throw std::runtime_error("TwoEnums descriptor set did not parse");
+    for (const auto &file : descriptors.file())
+      enumerations += file.enum_type_size();
+    if (enumerations != 2)
+      throw std::runtime_error("two enumerations did not get two descriptor enums");
+    // The same holds for a template specialization that names a record of the same name.
+    const auto ins = capture_schema("TwoIn");
+    const auto *first = find_field(*value_message(ins), "p1");
+    const auto *second = find_field(*find_field(*value_message(ins), "u")->record(), "p2");
+    if (first->cpp_type == second->cpp_type ||
+        ident_for_test(first->record()->cpp_type) == ident_for_test(second->record()->cpp_type) ||
+        second->cpp_type != "std::pair<TwoIn::(unnamed struct u)::In, int>")
+      throw std::runtime_error("two pairs of records of one name were not told apart: " +
+                               first->cpp_type + " / " + second->cpp_type);
+    // Pointers, containers and standard types of an unnamed struct carry no location either.
+    const auto shapes = capture_schema("Shapes");
+    if (find_field(*value_message(shapes), "p")->cpp_type != "Shapes::(unnamed struct a) *" ||
+        find_field(*value_message(shapes), "v")->cpp_type.find("(unnamed struct a)") ==
+            std::string::npos ||
+        find_field(*value_message(shapes), "pr")->cpp_type !=
+            "std::pair<Shapes::(unnamed struct a), int>")
+      throw std::runtime_error("a type of an unnamed struct is not spelled by it: " +
+                               find_field(*value_message(shapes), "p")->cpp_type);
+    // A bit-field of such an enumeration is named through the alias of the struct around it.
+    const auto bits = capture_codec("EnumBits", CodecAccess::snapshot_members);
+    if (!bits || bits.source.find("::E>(__builtin_addressof") == std::string::npos)
+      throw std::runtime_error("the enumeration of a bit-field is not named through its record");
+    // A union keeps the text of its alternatives that it always had.
+    const auto union_codec = capture_codec("UnionOwner", CodecAccess::snapshot_members);
+    const auto *anonymous_union =
+        (*find_record("UnionOwner")->fields().begin())->getType()->getAsCXXRecordDecl();
+    if (!union_codec ||
+        union_codec.source.find(anonymous_union->getQualifiedNameAsString() +
+                                "::(unnamed struct) s; int i") == std::string::npos)
+      throw std::runtime_error("the alternatives of an anonymous union changed: " + union_codec.source);
+    // A private enumeration of the unnamed struct cannot be named through its alias: the member
+    // is left out on both sides, with one reason; without a plan the codec refuses the record.
+    const char *unnameable =
+        "bit-field of an enumeration that generated code cannot name cannot be captured: e";
+    expect_codec_error("EnumPrivateBits", CodecAccess::snapshot_members, unnameable);
+    CapturePlan plan;
+    SnapshotFieldSelection selection;
+    selection.plan = &plan;
+    const auto type = clang::QualType(find_record("EnumPrivateBits")->getTypeForDecl(), 0);
+    StateFamilyKey family;
+    family.source_lineage_id[0] = 0x63;
+    family.cpp_state_type = "EnumPrivateBits";
+    family.cpp_scope_type = "tracer::EventValueSnapshot";
+    const auto planned = build_payload_schema(capture_context, type, family, {},
+                                              CodecAccess::snapshot_members, selection);
+    if (!planned)
+      throw std::runtime_error("the schema of a record with an unnameable enumeration failed: " +
+                               planned.error);
+    const auto &anonymous = *find_field(*value_message(planned), "u")->record();
+    if (anonymous.unavailable.size() != 1 || anonymous.unavailable[0].reason != unnameable)
+      throw std::runtime_error("the bit-field of an unnameable enumeration is not left out");
+    const auto left_out = render_payload_codec_source(capture_context, type,
+                                                      CodecAccess::snapshot_members, selection);
+    if (!left_out || left_out.source.find("++field_number;") == std::string::npos)
+      throw std::runtime_error("the codec does not skip the member the schema left out: " +
+                               left_out.error);
+    // An anonymous struct with a base: the codec walks no bases there, so neither is accepted.
+    expect_unnamed_error("AnonBase");
+    // A base that no member names, where members are selected and bases are not gathered.
+    SnapshotFieldSelection receiver;
+    receiver.record = find_record("Receiver");
+    receiver.names = {"w"};
+    const auto based = render_payload_codec_source(
+        capture_context, clang::QualType(receiver.record->getTypeForDecl(), 0),
+        CodecAccess::snapshot_members, receiver);
+    if (based || based.error != unnamed_record)
+      throw std::runtime_error("a base without a name was not refused: '" + based.error + "'");
+  }
+  // No member names the record, or the value is of the unnamed type itself: nothing in
+  // generated code can spell it.
+  expect_unnamed_error("PointerOnly");
+  {
+    const auto codec = [&] {
+      return render_payload_codec_source(capture_context, member_type("WithUnnamed", "inner"),
+                                         CodecAccess::snapshot_members);
+    }();
+    const auto schema = capture_schema("WithUnnamed::inner", member_type("WithUnnamed", "inner"));
+    if (codec || schema || codec.error != unnamed_record || schema.error != unnamed_record)
+      throw std::runtime_error("a value of an unnamed type was not refused: '" + codec.error +
+                               "' / '" + schema.error + "'");
+  }
   // A type only its class can name is reached through an alias; one anyone can name is not.
   const auto private_codec = capture_codec("WithPrivateType", CodecAccess::snapshot_members);
   if (!private_codec || private_codec.source.find("GrantType<") == std::string::npos)

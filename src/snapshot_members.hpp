@@ -13,6 +13,20 @@
 // Raw pointer and reference members that a prepared snapshot can follow.
 namespace tracer::snapshot_members {
 
+// Whether generated code can spell the record's name: neither it nor a record that encloses
+// it lacks both an identifier and a typedef name for linkage. A followed member is read by
+// naming the record that holds it and the record it points to, so a path that passes through
+// a record without a plain name, or ends at one, is not followed; the pointer stays an address.
+inline bool plain_named(const clang::CXXRecordDecl *record) {
+  for (const clang::DeclContext *context = record;
+       context && llvm::isa<clang::RecordDecl>(context); context = context->getParent()) {
+    const auto *tag = llvm::cast<clang::RecordDecl>(context);
+    if (!tag->getIdentifier() && !tag->getTypedefNameForAnonDecl())
+      return false;
+  }
+  return true;
+}
+
 // The type a pointer or reference member refers to, without cv-qualifiers.
 inline clang::QualType referent(clang::QualType type) {
   return type->getPointeeType();
@@ -91,7 +105,9 @@ inline const clang::CXXRecordDecl *smart_record(clang::QualType type) {
   }
   const auto *pointee = args[0].getAsType()->getAsCXXRecordDecl();
   pointee = pointee ? pointee->getDefinition() : nullptr;
-  return pointee && !pointee->isInStdNamespace() && !pointee->isUnion() ? pointee : nullptr;
+  return pointee && !pointee->isInStdNamespace() && !pointee->isUnion() && plain_named(pointee)
+             ? pointee
+             : nullptr;
 }
 
 // One hop along a member path. `deref` means the field is a smart pointer and
@@ -112,6 +128,10 @@ inline bool resolve(const clang::CXXRecordDecl *root, llvm::StringRef path,
   for (std::size_t i = 0; i < parts.size(); ++i) {
     const auto *field = record ? find(record, parts[i]) : nullptr;
     if (!field)
+      return false;
+    // A hop is spelled by the record that holds the field.
+    if (const auto *owner = llvm::dyn_cast<clang::CXXRecordDecl>(field->getParent());
+        owner && !plain_named(owner))
       return false;
     if (i + 1 == parts.size()) {
       steps.push_back({field, false});
@@ -234,15 +254,17 @@ inline Referent classify(clang::QualType type) {
   if (target.isNull())
     return Referent::other;
   const auto pointee = target.getUnqualifiedType().getCanonicalType();
-  if (referent_record(type))
-    return Referent::record;
+  if (const auto *record = referent_record(type))
+    return plain_named(record) ? Referent::record : Referent::other;
   if (type->isPointerType() && pointee->isCharType() &&
       !pointee->isSpecificBuiltinType(clang::BuiltinType::UChar))
     return Referent::text;
   if (const auto *enumeration = pointee->getAs<clang::EnumType>()) {
     // An enum that cannot be named from generated code cannot be followed.
     const auto *decl = enumeration->getDecl();
+    const auto *scope = llvm::dyn_cast<clang::CXXRecordDecl>(decl->getDeclContext());
     const bool nameable = decl->getIdentifier() && !decl->isInAnonymousNamespace() &&
+                          (!scope || plain_named(scope)) &&
                           !decl->getDeclContext()->isFunctionOrMethod() &&
                           (decl->getAccess() == clang::AS_public || decl->getAccess() == clang::AS_none);
     return nameable ? Referent::scalar : Referent::other;

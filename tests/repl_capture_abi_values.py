@@ -24,6 +24,16 @@ and through the record conversions `%cpp import` generates (argument_as<abi::Int
     vtable offset, adjustment of `this`.
   * A volatile scalar is captured; a member that is volatile class storage or a std::mutex is
     left out with the reason, the other members are captured, and the probes still install.
+  * A member of an unnamed struct type is captured with its values, as a message named
+    `<owner>::(unnamed struct <member>)` (`Unnamed`: `struct { ... } inner;`, `a, b[2]`, one
+    nested in another, one in a base class and one in a class template specialization, a
+    private one, one that holds a std::string, a std::vector and a union, an enumeration it
+    declares as a member and as a bit-field). A pointer inside one stays an address on the
+    prepared route, which follows the pointer beside it. An anonymous struct (a GNU extension;
+    `Anonymous`: with a bit-field and a reference, holding an unnamed struct, and a private
+    one, each after another member) is a message named `<owner>::(anonymous struct #N)` under
+    the field `__anonymous_struct_N` (issue #171). No name holds the source location Clang
+    prints for an unnamed type.
 
 The fixture is built by the compiler given with --compiler. With a GCC it is the toolchain the
 issue was reported on; the test is skipped (exit 77) when --require-gcc is given and it is not one.
@@ -44,6 +54,7 @@ HEADER = r"""#pragma once
 #include <mutex>
 #include <optional>
 #include <pthread.h>
+#include <string>
 #include <vector>
 
 namespace abi {
@@ -148,6 +159,58 @@ struct VolatileMore {
   union { int i; float f; } pairs[2] = {{9}, {10}};
 };
 
+// Members whose type has no name: only the member that declares it reaches it. Each is
+// declared after another member, so that it is not at the start of its owner.
+struct UnnamedBase { struct { int bv = 31; } base_inner; };
+template <class T> struct UnnamedTemplate { struct { T t = T(); } slot; };
+inline Key followed_key;
+class Unnamed : public UnnamedBase {
+public:
+  int head = 1;
+  struct { int x = 2; double d = 2.5; } inner;
+  struct { int v = 3; } a, b[2] = {{4}, {5}};
+  struct { struct { int z = 6; } deep; int y = 7; } mid;
+  struct {
+    std::string s = "abc";
+    std::vector<int> v{1, 2, 3};
+    union { int i; float f; } u{5};
+    long tail = 4;
+  } holding;
+  // An enumeration of the unnamed struct, as a member and as a bit-field.
+  struct { enum Kind { low = 1, high = 2 } kind = high; enum Mode { off, on } mode : 2; } flags;
+  UnnamedTemplate<short> templated;
+  Key *plain = &followed_key;
+  struct { Key *target = &followed_key; } pointers;
+  int after = 9;
+  Unnamed() { flags.mode = decltype(flags)::on; }
+
+private:
+  struct { int h = 8; } hidden_;
+};
+// Anonymous structs, a GNU extension: one with a bit-field and a reference, an unnamed struct
+// declared inside one, and a private one.
+inline int anonymous_target = 77;
+class Anonymous {
+public:
+  int before = 1;
+  struct {
+    int a = 2;
+    unsigned bits : 3;
+    int c = 3;
+    int &ref = anonymous_target;
+    int *address = &anonymous_target;
+  };
+  long gap = 11;
+  struct { struct { int w; } deep; int k = 10; };
+
+private:
+  struct { int p = 4; unsigned hidden_bits : 4; };
+
+public:
+  int tail = 12;
+  Anonymous() { bits = 5; hidden_bits = 6; deep.w = 9; }
+};
+
 #define ABI_CASES(X)                                                                       \
   X(plain, Plain) X(union_member, UnionMember) X(anon_union, AnonUnion)                    \
   X(unnamed_union, UnnamedUnion) X(nested_union, NestedUnion) X(raw_mutex, RawMutex)       \
@@ -155,7 +218,8 @@ struct VolatileMore {
   X(big_enum, BigEnum) X(member_pointer, MemberPointer) X(data_pointers, DataPointers)     \
   X(null_ptr, NullPtr)                                                                     \
   X(volatile_member, VolatileMember) X(volatile_class, VolatileClass)                      \
-  X(containers, Containers) X(hidden, Hidden) X(volatile_more, VolatileMore)
+  X(containers, Containers) X(hidden, Hidden) X(volatile_more, VolatileMore)              \
+  X(unnamed, Unnamed) X(anonymous, Anonymous)
 #define ABI_DECLARE(name, Type) int f_##name(const Type &value);
 ABI_CASES(ABI_DECLARE)
 #undef ABI_DECLARE
@@ -194,6 +258,7 @@ auto need = [](bool ok, const char* what) { if (!ok) throw std::runtime_error(wh
 auto le = [](const std::string& bytes, std::size_t offset, std::size_t count) { unsigned long long value = 0; for (std::size_t i = 0; i < count; ++i) value |= static_cast<unsigned long long>(static_cast<unsigned char>(bytes.at(offset + i))) << (8 * i); return value; };
 auto text = [](const tracer_repl::EventValue& value) { return value.as<std::string>(); };
 auto is_union = [](const tracer_repl::EventValue& value, const char* type, std::size_t size) { need(value.cpp_type() == type, "union type"); need(value.field("size").as<unsigned long long>() == size, "union size"); need(value.field("bytes").as<std::string>().size() == size, "union bytes"); need(value.field("active_member").as<std::string>() == "unknown", "union active member"); };
+auto named = [](const tracer_repl::EventValue& value, const char* type) { need(value.cpp_type() == type, "message name"); need(value.cpp_type().find(" at ") == std::string::npos, "a source location in a name"); };
 auto left_out = [](const tracer_repl::Event& event, const char* member, const char* reason) { const auto a = event.argument_snapshot(0); const auto found = a.unavailable().find(member); need(a.is_partial() && found != a.unavailable().end(), "the member was expected to be left out"); if (found->second.find(reason) == std::string::npos) throw std::runtime_error("unexpected reason: " + found->second); need(a.field("after").as<int>() == 9, "the member after the one left out"); };
 """
 
@@ -378,6 +443,72 @@ def checks(machine):
             'need(a.field("pairs").size() == 2 && '
             'le(text(a.field("pairs").at(1).field("bytes")), 0, 4) == 10 && '
             'a.field("pairs").at(0).field("size").as<int>() == 4, "unnamed union array");',
+        # Members of an unnamed struct type: captured, named by the member that declares them.
+        "unnamed":
+            'const auto a = e.argument_snapshot(0); '
+            'need(!a.is_partial() && a.unavailable().empty(), "nothing is left out"); '
+            'need(a.field("head").as<int>() == 1 && a.field("after").as<int>() == 9, "siblings"); '
+            'const auto inner = a.field("inner"); '
+            'named(inner, "abi::Unnamed::(unnamed struct inner)"); '
+            'need(inner.field("x").as<int>() == 2 && inner.field("d").as<double>() == 2.5, "members"); '
+            # `struct { ... } a, b[2];`: one type, named by the first declarator.
+            'const auto first = a.field("a"); const auto second = a.field("b"); '
+            'named(first, "abi::Unnamed::(unnamed struct a)"); '
+            'need(first.field("v").as<int>() == 3 && second.size() == 2 && '
+            'second.at(0).field("v").as<int>() == 4 && second.at(1).field("v").as<int>() == 5 && '
+            'second.at(1).cpp_type() == first.cpp_type(), "shared declarators"); '
+            # An unnamed struct inside an unnamed struct.
+            'const auto mid = a.field("mid"); named(mid, "abi::Unnamed::(unnamed struct mid)"); '
+            'named(mid.field("deep"), "abi::Unnamed::(unnamed struct mid)::(unnamed struct deep)"); '
+            'need(mid.field("deep").field("z").as<int>() == 6 && mid.field("y").as<int>() == 7, "nested"); '
+            # A string, a vector and a union in one.
+            'const auto holding = a.field("holding"); '
+            'named(holding, "abi::Unnamed::(unnamed struct holding)"); '
+            'need(holding.field("s").as<std::string>() == "abc" && holding.field("tail").as<long>() == 4, "string"); '
+            'need(holding.field("v").size() == 3 && holding.field("v").at(2).as<int>() == 3, "vector"); '
+            'is_union(holding.field("u"), "abi::Unnamed::(unnamed struct holding)::(unnamed union)", 4); '
+            'need(le(text(holding.field("u").field("bytes")), 0, 4) == 5, "union"); '
+            # An enumeration it declares, as a member and as a bit-field.
+            'const auto flags = a.field("flags"); '
+            'need(flags.field("kind").as<int>() == 2 && flags.field("mode").as<int>() == 1, "enumerations"); '
+            # In a base class, in a class template specialization, and a private one.
+            'named(a.field("base_inner"), "abi::UnnamedBase::(unnamed struct base_inner)"); '
+            'need(a.field("base_inner").field("bv").as<int>() == 31, "unnamed struct in a base"); '
+            'named(a.field("templated").field("slot"), "abi::UnnamedTemplate<short>::(unnamed struct slot)"); '
+            'need(a.field("templated").field("slot").field("t").as<int>() == 0, "in a template"); '
+            'named(a.field("hidden_"), "abi::Unnamed::(unnamed struct hidden_)"); '
+            'need(a.field("hidden_").field("h").as<int>() == 8, "private unnamed struct"); '
+            # A pointer inside an unnamed struct is an address; the pointer beside it is followed
+            # where the route follows pointers.
+            'const auto target = a.field("pointers").field("target"); '
+            'need(target.as<unsigned long long>() != 0 && '
+            'target.as<unsigned long long>() == a.field("plain").as<unsigned long long>(), "address"); '
+            'bool followed = false; try { (void)a.field("pointers").field("target_snapshot"); followed = true; } '
+            'catch (const std::out_of_range&) {} need(!followed, "a pointer in an unnamed struct is not followed"); '
+            'FOLLOWED',
+        # An anonymous struct is a message of its own under a field that names it; each sits after
+        # another member, so its offset in the owner is not zero.
+        "anonymous":
+            'const auto a = e.argument_snapshot(0); '
+            'need(!a.is_partial() && a.unavailable().empty(), "nothing is left out"); '
+            'need(a.field("before").as<int>() == 1 && a.field("gap").as<long>() == 11 && '
+            'a.field("tail").as<int>() == 12, "siblings"); '
+            'const auto group = a.field("__anonymous_struct_0"); '
+            'named(group, "abi::Anonymous::(anonymous struct #0)"); '
+            'need(group.field("a").as<int>() == 2 && group.field("bits").as<unsigned>() == 5 && '
+            'group.field("c").as<int>() == 3, "bit-field"); '
+            'need(group.field("ref").as<unsigned long long>() != 0 && '
+            'group.field("ref").as<unsigned long long>() == group.field("address").as<unsigned long long>(), '
+            '"reference"); '
+            'const auto holder = a.field("__anonymous_struct_1"); '
+            'named(holder, "abi::Anonymous::(anonymous struct #1)"); '
+            'named(holder.field("deep"), "abi::Anonymous::(anonymous struct #1)::(unnamed struct deep)"); '
+            'need(holder.field("deep").field("w").as<int>() == 9 && holder.field("k").as<int>() == 10, '
+            '"unnamed struct inside an anonymous one"); '
+            'const auto hidden = a.field("__anonymous_struct_2"); '
+            'named(hidden, "abi::Anonymous::(anonymous struct #2)"); '
+            'need(hidden.field("p").as<int>() == 4 && hidden.field("hidden_bits").as<unsigned>() == 6, '
+            '"private anonymous struct");',
     }
 
 
@@ -389,6 +520,7 @@ TYPES = {
     "null_ptr": "NullPtr",
     "volatile_member": "VolatileMember", "volatile_class": "VolatileClass",
     "containers": "Containers", "hidden": "Hidden", "volatile_more": "VolatileMore",
+    "unnamed": "Unnamed", "anonymous": "Anonymous",
 }
 # Records the REPL maps to local values: `%cpp import` writes their conversions, which
 # Event::argument_as<T>() then uses.
@@ -419,6 +551,13 @@ def main():
         Path(args.repl).with_name("clang-tracer-prepare-injectors-native"))
     expected = checks(platform.machine())
     assert set(expected) == set(TYPES)
+    # What each route does with the pointer beside the unnamed struct: only a prepared package
+    # follows pointers, and it stores the pointee's snapshot beside the pointer.
+    followed = {
+        "direct": "",
+        "prepared": 'need(a.field("plain_snapshot").field("a").as<int>() == 1 && '
+                    'a.field("plain_snapshot").field("b").as<int>() == 2, "followed pointer"); ',
+    }
 
     with tempfile.TemporaryDirectory(prefix="tracer-abi-values-") as path:
         root = Path(args.keep) if args.keep else Path(path)
@@ -468,7 +607,7 @@ def main():
                     f"--timeout 40 --as got_{name}\n"
                     f'{{ auto got = tracer.batch("got_{name}"); '
                     f'if (got.size() < 1) throw std::runtime_error("no event: {name}"); '
-                    f"const auto& e = got.at(0); {expected[name]} "
+                    f"const auto& e = got.at(0); {expected[name].replace('FOLLOWED', followed[route])} "
                     f'std::cout << "CASE {name} VALUES_OK\\n"; }}\n')
             with subprocess.Popen([root / "program"], cwd=root, stdout=subprocess.PIPE,
                                   text=True) as target:
