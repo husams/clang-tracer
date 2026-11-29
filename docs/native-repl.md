@@ -2900,6 +2900,15 @@ A `std::mutex`, `std::condition_variable`, stream, `std::thread` and
 `PARTIAL`, and no lock is taken. Shared-context state (`State<T>`) does not
 admit these types.
 
+A `std::map` or `std::unordered_map` is read as a list of entries, each with a `key` and a
+`value`, and its key can be any type that is captured itself: a record, a floating-point number,
+a wide string, a `std::optional`, a `std::pair`, `std::tuple` or `std::variant` (wherever those
+are captured), or a container. A container key reads as a sequence (an empty one as an empty
+sequence), and the key of a disengaged `std::optional` reads as null. `as<std::map<K, V>>()`
+converts such keys with the codecs of `K`, and the entries keep the order the map iterates in.
+Shared-context state (`State<T>`) and retained context payloads still need a key that is an
+integer, a `bool`, an enumeration or a `std::string`.
+
 There is a 4-KiB payload limit per value, a 16-KiB thread-local capture arena,
 and bounded schema/item/depth limits. Missing, unsupported, truncated, malformed
 or over-budget snapshots throw; a partial snapshot never pretends to hold the

@@ -698,6 +698,8 @@ struct Builder {
   bool recursion = false;
   // A std::basic_string_view is admitted without the snapshot access policy.
   bool borrowed_views = false;
+  // A map may be keyed by any capturable type, not only by a scalar.
+  bool any_map_key = false;
   const SnapshotFieldSelection *selection = nullptr;
   // Plan mode only: a standard record is walked as it always was, so that its
   // reason is the one the all-or-nothing capture reports.
@@ -1489,17 +1491,18 @@ struct Builder {
         if (!error.empty()) {
           return out;
         }
-        if (key_field.kind != SchemaKind::boolean &&
+        // A retained payload identifies an entry by a scalar key; a value snapshot only
+        // reads the entries back, so it takes any key that can be captured.
+        if (!any_map_key && key_field.kind != SchemaKind::boolean &&
             key_field.kind != SchemaKind::signed_integer &&
             key_field.kind != SchemaKind::unsigned_integer &&
             key_field.kind != SchemaKind::enumeration &&
             key_field.kind != SchemaKind::string) {
-          error = "unsupported non-scalar map key: " + name;
-          return out;
-        }
-        if (tn == "std::unordered_map" &&
-            key_field.kind == SchemaKind::message) {
-          error = "unordered_map custom key hash is unsupported: " + name;
+          // A wide string is named as a reader sees it.
+          error = "unsupported map key type '" +
+                  (wide_string_field(key_field) ? key_field.message->cpp_type : spelling(a)) +
+                  "' (a retained context value keys a map by an integer, bool, enumeration or "
+                  "std::string): " + name;
           return out;
         }
         out.key = std::make_shared<SchemaField>(std::move(key_field));
@@ -1742,7 +1745,14 @@ struct DescriptorEmitter {
         k->set_name("key");
         k->set_number(1);
         k->set_label(FD::LABEL_OPTIONAL);
-        set_type(*f.key, path + "_key", k);
+        if (f.key->repeated) {
+          // A container key is one field: a message that holds the elements, as for a
+          // container inside a container.
+          k->set_type(FD::TYPE_MESSAGE);
+          k->set_type_name(full(container_wrapper(*f.key, path + "_key")));
+        } else {
+          set_type(*f.key, path + "_key", k);
+        }
         auto *v = m->add_field();
         v->set_name("value");
         v->set_number(2);
@@ -2521,7 +2531,8 @@ CodecSourceResult render_payload_codec_source(clang::ASTContext &ast,
                                               clang::QualType payload,
                                               CodecAccess access_policy, const SnapshotFieldSelection &selection,
                                               SchemaRecursion recursion,
-                                              SchemaBorrowedViews borrowed_views) {
+                                              SchemaBorrowedViews borrowed_views,
+                                              SchemaMapKeys map_keys) {
   CodecSourceResult result;
   const auto type = payload.getCanonicalType().getAsString();
   if (type.empty()) {
@@ -2536,6 +2547,7 @@ CodecSourceResult render_payload_codec_source(clang::ASTContext &ast,
   validator.payload = true;
   validator.recursion = recursion == SchemaRecursion::allow;
   validator.borrowed_views = borrowed_views == SchemaBorrowedViews::allow;
+  validator.any_map_key = map_keys == SchemaMapKeys::any;
   validator.selection = &selection;
   (void)validator.describe(payload, "value", 1, 0);
   if (!validator.error.empty()) {
@@ -2765,7 +2777,8 @@ SchemaResult build_payload_schema_impl(clang::ASTContext &ast,
                                        SchemaLimits limits,
                                        CodecAccess access_policy, const SnapshotFieldSelection &selection,
                                        SchemaRecursion recursion,
-                                       SchemaBorrowedViews borrowed_views) {
+                                       SchemaBorrowedViews borrowed_views,
+                                       SchemaMapKeys map_keys) {
   SchemaResult result;
   const auto payload_type = canonical_with_template_arguments(payload);
   if (payload.isNull() || payload_type.empty()) {
@@ -2793,6 +2806,7 @@ SchemaResult build_payload_schema_impl(clang::ASTContext &ast,
   b.payload = true;
   b.recursion = recursion == SchemaRecursion::allow;
   b.borrowed_views = borrowed_views == SchemaBorrowedViews::allow;
+  b.any_map_key = map_keys == SchemaMapKeys::any;
   b.selection = &selection;
   auto *file = b.files.add_file();
   file->set_name("state_schema.proto");
@@ -2863,9 +2877,10 @@ SchemaResult build_payload_schema(clang::ASTContext &ast,
                                   StateFamilyKey family, SchemaLimits limits,
                                   CodecAccess access_policy, const SnapshotFieldSelection &selection,
                                   SchemaRecursion recursion,
-                                  SchemaBorrowedViews borrowed_views) {
-  return build_payload_schema_impl(ast, payload, std::move(family), limits,
-                                   access_policy, selection, recursion, borrowed_views);
+                                  SchemaBorrowedViews borrowed_views,
+                                  SchemaMapKeys map_keys) {
+  return build_payload_schema_impl(ast, payload, std::move(family), limits, access_policy,
+                                   selection, recursion, borrowed_views, map_keys);
 }
 
 bool has_standard_value_adapter(clang::QualType type) {
