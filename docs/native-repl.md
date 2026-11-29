@@ -2260,6 +2260,45 @@ Reference/value arguments are snapshotted at entry; POST events retain that
 entry snapshot even if the function mutates or frees the original contents.
 Return objects are captured at return, before leaving their valid lifetime.
 
+A `std::wstring`, `std::u16string`, `std::u32string` and a `std::wstring_view`,
+`std::u16string_view` or `std::u32string_view` member is captured too, as its
+code units exactly as stored: no conversion and no check, so an embedded NUL, an
+unpaired surrogate and a UTF-32 value that is not a character are kept. A view
+is captured as an owned copy of the characters it viewed when the call was made.
+Only the standard traits and allocator are captured. The value is a record of
+four parts:
+
+| Part | Content |
+| --- | --- |
+| `encoding` | `utf-16le`, `utf-16be`, `utf-32le` or `utf-32be`: the width of the code unit (`sizeof` of the character type in the target) and the byte order of the target. `wchar_t` is `utf-32le` on Linux x86-64. |
+| `unit_bytes` | The width of a code unit, 2 or 4. |
+| `units` | The code units, in order, `unit_bytes` each, in the byte order `encoding` names. |
+| `size` | The number of code units the string held. It is larger than the number in `units` only when a limit cut the string. |
+
+`cpp_type()` is `std::wstring`, `std::u16string`, `std::u32string` or the
+`_view` name, whichever route captured it. Read the exact units with
+`as<std::wstring>()`, `as<std::u16string>()` or `as<std::u32string>()`. The
+conversion goes by the width of the code unit, not by the name: a `std::wstring`
+captured with 4-byte units converts to `std::u32string`, and `as<std::wstring>()`
+needs the same `wchar_t` width in the REPL as in the target. A different width
+throws `std::invalid_argument`
+(`event string has 2-byte code units; std::u32string needs 4`). `as<std::string>()`
+on a wide string throws and names these conversions. `as<std::u16string_view>()`
+(any `std::basic_string_view`) is refused when the code is compiled: a view into
+the event would dangle, so ask for the `std::basic_string` type.
+
+`text()` returns a string as UTF-8, for display: a narrow string unchanged, a wide
+string transcoded, with U+FFFD for every code unit that is not part of a valid
+sequence (an unpaired surrogate, a UTF-32 value above U+10FFFF or in the
+surrogate range). It is not the exact content; use the `as<>` conversions for
+that. `is_string()` is true for a narrow or a wide string.
+
+```cpp
+auto order = e.argument_snapshot(0);
+std::u16string title = order.field("title").as<std::u16string>();
+std::cout << order.field("title").text() << ' ' << order.field("title").field("size").as<int>() << '\n';
+```
+
 For a raw pointer to a record with layout metadata, add
 `--snapshot-return-pointee` to `%probe inject`. The built-in observer copies
 the fields immediately after the function returns. Use a type declaration that
@@ -2396,7 +2435,7 @@ the event or the prepare output says which option to raise.
 | `--follow-members` | `TRACER_PREPARE_FOLLOW_MEMBERS` | prepare tool, `%probe prepare`, `%probe inject` | 48 | 0-4294967295 | Followed members per probe, policy-named ones first. Each adds about 160 bytes of stack to the generated wrapper. |
 | `--record-members` | `TRACER_PREPARE_RECORD_MEMBERS` | prepare tool, `%probe prepare` | 32 | 0-4294967295 | Pointer members discovered automatically per record. |
 | `--nested-depth` | `TRACER_PREPARE_NESTED_DEPTH` | prepare tool, `%probe prepare` | 2 | 0-4294967295 | Levels of by-value records and smart pointers searched for pointer members. |
-| `--string-bytes` | `TRACER_PREPARE_STRING_BYTES` | prepare tool, `%probe prepare`, `%probe inject` | 4000 | 0-65536 | Bytes kept of one string (`char *` or `std::string`) in a followed member. At most the slice minus 96 bytes of framing. |
+| `--string-bytes` | `TRACER_PREPARE_STRING_BYTES` | prepare tool, `%probe prepare`, `%probe inject` | 4000 | 0-65536 | Bytes kept of one string (`char *`, `std::string` or a wide string) in a followed member. A wide string counts the bytes of its code units and is cut at a whole code unit. At most the slice minus 96 bytes of framing. |
 | `--vector-elements` | `TRACER_PREPARE_VECTOR_ELEMENTS` | prepare tool, `%probe prepare`, `%probe inject` | 4096 | 0-4294967295 | Elements of a `std::vector` in a followed member; a larger vector is left out. The captured bytes must also fit `--snapshot-slice` (5000 `int` elements need `--vector-elements 5000 --snapshot-slice 32768`). |
 | `--checked-reads` | `TRACER_PREPARE_CHECKED_READS` | prepare tool, `%probe prepare`, `%probe inject` | 256 | 1-4294967295 | Checked memory reads (system calls) one followed member may spend. |
 | `--snapshot-reserve` | `TRACER_PREPARE_SNAPSHOT_RESERVE` | prepare tool, `%probe prepare`, `%probe inject` | 8192 | 0-4294967295 | Bytes of the per-thread storage that members captured at entry leave for the roots encoded later (a result, nested calls). |
@@ -2456,7 +2495,7 @@ What you see when a limit cuts something:
 | A member's own pointer members were not followed (`--follow-depth`) | field `<field>_snapshot_cut` of the parent | `its pointer members were not followed: raise --follow-depth` |
 | Members dropped by `--follow-members` below a member | field `<field>_snapshot_cut` of the parent | `some of its pointer members were not followed: raise --follow-members` |
 | Members dropped by `--follow-members` at a root | field `snapshot_cut` of the root | `N pointer members were not followed: raise --follow-members` |
-| String shortened (`--string-bytes`, or the slice bounds it) | field `<field>_snapshot_cut` | `a C string was shortened: raise --string-bytes (and --snapshot-slice, which also bounds it)` (`a string was ...` for a `std::string`) |
+| String shortened (`--string-bytes`, or the slice bounds it) | field `<field>_snapshot_cut` | `a C string was shortened: raise --string-bytes (and --snapshot-slice, which also bounds it)` (`a string was ...` for a `std::string` or a wide string; a wide string keeps whole code units, so a limit that falls inside one keeps the units before it, and `size` of the copy is still the length of the source) |
 | Vector larger than `--vector-elements` | field `<field>_snapshot_cut` | `a vector was left out because it is larger than the limit: raise --vector-elements` |
 | Checked reads ran out | field `<field>_snapshot_cut` | `the checked reads of a followed member ran out: raise --checked-reads` |
 | Member does not fit the slice | field `<field>_snapshot_cut` | `a followed member does not fit the snapshot payload: raise --snapshot-slice or --snapshot-arena` |
@@ -2505,6 +2544,12 @@ pointer, its optional value and the node), a tree node nested by value takes
 one. A value nested by value deeper than the depth limit has no pointer to cut
 at and is reported as `LIMIT_EXCEEDED` (`snapshot exceeds depth budget`), as
 before.
+
+A string longer than the string limit of the snapshot is reported as
+`LIMIT_EXCEEDED` too: `snapshot exceeds string budget: a string holds more than N
+bytes`, with `: raise --max-string-bytes` where the probe has that option. The
+limit counts bytes of storage, so a `std::u16string` of 3000 units holds 6000
+bytes, and `std::u32string` of 1100 units is over a 4096-byte limit.
 
 `event.argument_as<T>(0)` rebuilds trees, lists and graphs whose snapshot is
 whole: a `std::shared_ptr` captured as an alias shares the object rebuilt for
@@ -2791,11 +2836,18 @@ fields, including nested records and supported STL members. Both capture routes,
 | `std::unique_ptr`, `std::shared_ptr` (default deleter) | `address`, a copy of the owned object in `value`, and `omitted` when the copy was left out. A `std::unique_ptr<T[]>` stores no length, so only its address is captured. |
 | `std::weak_ptr` | `expired`. |
 | `std::any` | `kind` and the `int`, `bool` or `std::string` it holds, or the name of its type. |
-| `std::string_view` (plain `char`) | The characters it refers to. |
+| `std::string_view` | The characters it refers to. A wide view is captured as a wide string (see *Strings and class/struct values* above). |
 
-Volatile class storage, wide/custom-character strings and standard types
-without a codec (such as `std::mutex` or `std::ostringstream`) are unavailable
-for general automatic record capture.
+Volatile class storage, strings of a character type other than `char`,
+`wchar_t`, `char16_t` and `char32_t`, strings with custom traits or a custom
+allocator, and standard types without a codec (such as `std::mutex` or
+`std::ostringstream`) are unavailable for general automatic record capture. The
+reason names the member:
+`unsupported string character type 'unsigned char' (char, wchar_t, char16_t and
+char32_t are captured): text`, `unsupported string traits 'T' (only
+std::char_traits is captured): text`, `unsupported string allocator 'A' (only
+std::allocator is captured): text`, and for a view
+`unsupported string_view traits (only std::char_traits is captured): text`.
 
 Two things still need a prepared package. A method's receiver is captured only
 on the prepared route. A raw pointer or reference member is followed to the
@@ -2853,6 +2905,7 @@ other record:
 | `long double` | `format` (`x87-extended-80`, `ieee-binary128`, `ieee-binary64` or `ibm-double-double`) and `bytes`: the value in that format, least significant byte first, without the padding of its storage. | `as<long double>()` is exact when the local format is the same; `as<double>()` gives the nearest double. |
 | `__int128`, `unsigned __int128` | `low` (unsigned 64 bits) and `high` (signed for `__int128`); the value is `high * 2^64 + low`. | `as<__int128>()`, `as<unsigned __int128>()`, with a range check. |
 | An enumeration whose underlying type is wider than 32 bits, or with an enumerator outside the `int32` range | One integer of the underlying width and signedness. `cpp_type()` names the enumeration. The schema carries the type and each `name=value` enumerator as the field options 50181 and 50182. | `as<Enum>()` |
+| A wide string or view: `std::wstring`, `std::u16string`, `std::u32string`, `std::wstring_view`, `std::u16string_view`, `std::u32string_view` | `encoding`, `unit_bytes`, `units` (the code units as stored) and `size` (the number of code units). `cpp_type()` is the type's name, a view included. | `as<std::wstring>()`, `as<std::u16string>()`, `as<std::u32string>()` (exact units; a view converts to the owning type); `text()` for UTF-8. |
 | A pointer to a data member | `abi` (`itanium`), `null` and `offset` (-1 when null). | `as<M C::*>()` |
 | A pointer to a member function | `abi` (`itanium`, or `itanium-arm` on AArch64), `null`, `is_virtual`, `address` (a non-virtual function), `vtable_offset` (a virtual one) and `this_adjustment`. | Only a null pointer has a local value. |
 | `std::nullptr_t` | `null`, which is true. | `as<std::nullptr_t>()` |

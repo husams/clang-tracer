@@ -1565,6 +1565,282 @@ struct WideState : tracer::shared_state<Scope> { __int128 wide; Big big; };
                 wide_state.record->root->fields[1].enum_wide,
             "wide state lost its exact forms");
 
+  // Wide strings and views (issue #177): a record of the code units, the same on both codec
+  // access policies, and a reason that names the member for what is not captured.
+  const std::string wide_source = R"cpp(
+#include "tracer/context.hpp"
+#include <array>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <variant>
+#include <vector>
+namespace wide_schema {
+struct Scope {};
+template <class T> struct Traits : std::char_traits<T> {};
+template <class T> struct Allocator : std::allocator<T> {};
+struct Owned {
+  int tag;
+  std::wstring w;
+  std::u16string u16;
+  std::u32string u32;
+  std::string narrow;
+};
+struct Views {
+  std::wstring_view w;
+  std::u16string_view u16;
+  std::u32string_view u32;
+  std::string_view narrow;
+};
+struct Containers {
+  std::vector<std::u16string> items;
+  std::optional<std::wstring> maybe;
+  std::set<std::u32string> ordered;
+  std::unordered_set<std::u16string> hashed;
+  std::array<std::wstring, 2> fixed;
+  std::map<int, std::u16string> by_number;
+  std::unordered_map<int, std::wstring> hashed_by_number;
+};
+struct Wrapped {
+  std::pair<int, std::u16string> pair;
+  std::tuple<std::wstring, int> tuple;
+  std::variant<int, std::u32string> variant;
+  std::unique_ptr<std::u16string> owned;
+  std::shared_ptr<std::wstring> shared;
+};
+struct WideKey { std::map<std::u16string, int> by_text; };
+struct HashedViews { std::unordered_set<std::u16string_view> views; };
+struct WideState : tracer::shared_state<Scope> { std::u16string text; };
+struct ViewState : tracer::shared_state<Scope> { std::u16string_view text; };
+struct NarrowState : tracer::shared_state<Scope> { std::string text; };
+struct AllocatorString { std::basic_string<char, std::char_traits<char>, Allocator<char>> text; };
+struct AllocatorWideString {
+  std::basic_string<char16_t, std::char_traits<char16_t>, Allocator<char16_t>> text;
+};
+struct TraitsString { std::basic_string<char, Traits<char>> text; };
+struct TraitsWideString { std::basic_string<wchar_t, Traits<wchar_t>> text; };
+struct UnsignedString { std::basic_string<unsigned char> text; };
+struct TraitsView { std::basic_string_view<char, Traits<char>> text; };
+struct TraitsWideView { std::basic_string_view<char16_t, Traits<char16_t>> text; };
+struct UnsignedView { std::basic_string_view<unsigned char> text; };
+struct PartialAllocator { int keep = 1; std::basic_string<char, std::char_traits<char>, Allocator<char>> text; };
+}
+)cpp";
+  auto wide_ast = clang::tooling::buildASTFromCodeWithArgs(wide_source, arguments,
+                                                           "wide-schema-fixture.cc");
+  if (!wide_ast || wide_ast->getDiagnostics().hasErrorOccurred())
+    throw std::runtime_error("wide string fixture failed to parse");
+  auto &wide_context = wide_ast->getASTContext();
+  const auto wide_check = [](bool ok, const std::string &what) {
+    if (!ok)
+      throw std::runtime_error("wide string schema: " + what);
+  };
+  const auto wide_record = [&](const char *name) {
+    SchemaRecordFinder finder;
+    finder.name = std::string("wide_schema::") + name;
+    finder.TraverseDecl(wide_context.getTranslationUnitDecl());
+    wide_check(finder.record != nullptr, std::string("fixture record missing: ") + name);
+    return finder.record;
+  };
+  const auto wide_family = [](const std::string &type) {
+    StateFamilyKey key;
+    key.source_lineage_id[0] = 0x77;
+    key.cpp_state_type = type;
+    key.cpp_scope_type = "wide_schema::Scope";
+    return key;
+  };
+  const auto wide_type = [&](const char *name) {
+    return clang::QualType(wide_record(name)->getTypeForDecl(), 0);
+  };
+  const auto wide_build = [&](const char *name, CodecAccess access,
+                              SchemaBorrowedViews views = SchemaBorrowedViews::reject,
+                              CapturePlan *plan = nullptr) {
+    SnapshotFieldSelection selection;
+    selection.plan = plan;
+    return build_payload_schema(wide_context, wide_type(name),
+                                wide_family(std::string("wide_schema::") + name), {}, access,
+                                selection, SchemaRecursion::reject, views);
+  };
+  const auto wide_fields = [&](const SchemaResult &built) -> const std::vector<SchemaField> & {
+    return built.record->root->fields[0].message->fields;
+  };
+  const auto wide_named = [&](const std::vector<SchemaField> &fields, const char *name)
+      -> const SchemaField & {
+    const auto found = std::find_if(fields.begin(), fields.end(),
+                                    [&](const auto &f) { return f.name == name; });
+    wide_check(found != fields.end(), std::string("field missing: ") + name);
+    return *found;
+  };
+  // The four parts of a wide string, whichever way it is held.
+  const auto wide_form = [&](const SchemaField &field, const char *type) {
+    wide_check(field.kind == SchemaKind::message && field.message &&
+                   field.message->cpp_type == type && field.message->fields.size() == 4,
+               std::string("wrong form of ") + field.name + ": " +
+                   (field.message ? field.message->cpp_type : "not a message"));
+    const std::pair<const char *, SchemaKind> parts[] = {
+        {"encoding", SchemaKind::string},
+        {"unit_bytes", SchemaKind::unsigned_integer},
+        {"units", SchemaKind::bytes},
+        {"size", SchemaKind::unsigned_integer}};
+    for (std::size_t i = 0; i < 4; ++i) {
+      const auto &part = field.message->fields[i];
+      wide_check(part.name == parts[i].first && part.kind == parts[i].second &&
+                     part.number == i + 1,
+                 std::string("wrong part of ") + field.name + ": " + part.name);
+    }
+  };
+  const auto wide_compiles = [&](const char *name, CodecAccess access, SchemaBorrowedViews views) {
+    SnapshotFieldSelection selection;
+    const auto codec = render_payload_codec_source(wide_context, wide_type(name), access,
+                                                   selection, SchemaRecursion::reject, views);
+    wide_check(bool(codec), std::string("codec generation failed for ") + name + ": " +
+                                codec.error);
+    auto codec_ast = clang::tooling::buildASTFromCodeWithArgs(
+        "#include \"context_codec.hpp\"\n" + wide_source + codec.source, arguments,
+        "wide-codec-fixture.cc");
+    wide_check(codec_ast && !codec_ast->getDiagnostics().hasErrorOccurred(),
+               std::string("generated codec did not compile for ") + name);
+  };
+  const auto wide_error = [&](const char *name, CodecAccess access,
+                              SchemaBorrowedViews views = SchemaBorrowedViews::allow) {
+    const auto built = wide_build(name, access, views);
+    wide_check(!built, std::string(name) + " was accepted");
+    return built.error;
+  };
+  const auto wide_expect = [&](const std::string &error, const std::string &text,
+                               const char *what) {
+    wide_check(error.find(text) != std::string::npos,
+               std::string(what) + ": expected '" + text + "', got '" + error + "'");
+  };
+  for (const auto access : {CodecAccess::public_members, CodecAccess::snapshot_members}) {
+    const auto owned = wide_build("Owned", access);
+    wide_check(bool(owned), "owned strings rejected: " + owned.error);
+    wide_form(wide_named(wide_fields(owned), "w"), "std::wstring");
+    wide_form(wide_named(wide_fields(owned), "u16"), "std::u16string");
+    wide_form(wide_named(wide_fields(owned), "u32"), "std::u32string");
+    wide_check(wide_named(wide_fields(owned), "narrow").kind == SchemaKind::string,
+               "a narrow string is not a plain string any more");
+    wide_compiles("Owned", access, SchemaBorrowedViews::reject);
+    // A view is borrowed storage: a retained payload refuses it, a value snapshot (which
+    // is encoded while the call is live) admits it.
+    const auto views = wide_build("Views", access, SchemaBorrowedViews::allow);
+    wide_check(bool(views), "views rejected when allowed: " + views.error);
+    wide_form(wide_named(wide_fields(views), "w"), "std::wstring_view");
+    wide_form(wide_named(wide_fields(views), "u16"), "std::u16string_view");
+    wide_form(wide_named(wide_fields(views), "u32"), "std::u32string_view");
+    wide_check(wide_named(wide_fields(views), "narrow").kind == SchemaKind::string,
+               "a narrow view is not a plain string any more");
+    wide_compiles("Views", access, SchemaBorrowedViews::allow);
+    if (access == CodecAccess::public_members)
+      wide_expect(wide_error("Views", access, SchemaBorrowedViews::reject),
+                  "unsupported shared state member w: std::string_view refers to borrowed storage",
+                  "a view without the switch on public access");
+    else
+      wide_check(bool(wide_build("Views", access, SchemaBorrowedViews::reject)),
+                 "a snapshot refuses views");
+    // The same holds for what holds strings.
+    const auto containers = wide_build("Containers", access);
+    wide_check(bool(containers), "containers of wide strings rejected: " + containers.error);
+    const auto &held = wide_fields(containers);
+    const auto element = [&](const char *name, const char *type) {
+      const auto &field = wide_named(held, name);
+      wide_check(field.value != nullptr, std::string(name) + " has no element");
+      wide_form(*field.value, type);
+    };
+    element("items", "std::u16string");
+    element("maybe", "std::wstring");
+    element("ordered", "std::u32string");
+    element("hashed", "std::u16string");
+    element("fixed", "std::wstring");
+    wide_form(*wide_named(held, "by_number").value, "std::u16string");
+    wide_form(*wide_named(held, "hashed_by_number").value, "std::wstring");
+    wide_check(wide_named(held, "hashed").kind == SchemaKind::unordered_set,
+               "an unordered_set of wide strings is not a set");
+    wide_compiles("Containers", access, SchemaBorrowedViews::reject);
+    // The map key is still a scalar (issue #173).
+    wide_expect(wide_error("WideKey", access), "unsupported non-scalar map key: by_text",
+                "a wide string map key");
+    wide_expect(wide_error("TraitsString", access),
+                "unsupported string traits 'wide_schema::Traits<char>' (only std::char_traits is "
+                "captured): text",
+                "custom traits");
+    wide_expect(wide_error("TraitsWideString", access),
+                "unsupported string traits 'wide_schema::Traits<wchar_t>' (only std::char_traits "
+                "is captured): text",
+                "custom wide traits");
+    wide_expect(wide_error("AllocatorString", access),
+                "unsupported string allocator 'wide_schema::Allocator<char>' (only std::allocator "
+                "is captured): text",
+                "custom allocator");
+    wide_expect(wide_error("AllocatorWideString", access),
+                "unsupported string allocator 'wide_schema::Allocator<char16_t>' (only "
+                "std::allocator is captured): text",
+                "custom wide allocator");
+    wide_expect(wide_error("UnsignedString", access),
+                "unsupported string character type 'unsigned char' (char, wchar_t, char16_t and "
+                "char32_t are captured): text",
+                "an unsigned char string");
+    wide_expect(wide_error("TraitsView", access),
+                "unsupported string_view traits (only std::char_traits is captured): text",
+                "custom view traits");
+    wide_expect(wide_error("TraitsWideView", access),
+                "unsupported string_view traits (only std::char_traits is captured): text",
+                "custom wide view traits");
+    wide_expect(wide_error("UnsignedView", access),
+                "unsupported string character type 'unsigned char' (char, wchar_t, char16_t and "
+                "char32_t are captured): text",
+                "an unsigned char view");
+    // A capture plan leaves the member out with the same reason and keeps the rest.
+    CapturePlan plan;
+    const auto partial = wide_build("PartialAllocator", access, SchemaBorrowedViews::allow, &plan);
+    wide_check(bool(partial), "plan rejected a custom allocator: " + partial.error);
+    const auto &partial_message = *partial.record->root->fields[0].message;
+    wide_check(partial_message.fields.size() == 1 && partial_message.fields[0].name == "keep" &&
+                   partial_message.unavailable.size() == 1 &&
+                   partial_message.unavailable[0].name == "text" &&
+                   partial_message.unavailable[0].number == 2 &&
+                   partial_message.unavailable[0].reason.find("unsupported string allocator") !=
+                       std::string::npos &&
+                   partial_message.unavailable[0].reason.find(": text") != std::string::npos,
+               "the member with a custom allocator is not left out with its reason");
+  }
+  // The elements of a snapshot that need its access policy.
+  const auto wrapped = wide_build("Wrapped", CodecAccess::snapshot_members);
+  wide_check(bool(wrapped), "wrapped wide strings rejected: " + wrapped.error);
+  const auto &wrapped_fields = wide_fields(wrapped);
+  wide_form(wide_named(wrapped_fields, "pair").message->fields[1], "std::u16string");
+  wide_form(wide_named(wrapped_fields, "tuple").message->fields[0], "std::wstring");
+  wide_check(wide_named(wrapped_fields, "variant").message->fields[2].value != nullptr,
+             "the variant lost its alternative");
+  wide_form(*wide_named(wrapped_fields, "variant").message->fields[2].value, "std::u32string");
+  wide_form(*wide_named(wrapped_fields, "owned").message->fields[1].value, "std::u16string");
+  wide_form(*wide_named(wrapped_fields, "shared").message->fields[1].value, "std::wstring");
+  wide_compiles("Wrapped", CodecAccess::snapshot_members, SchemaBorrowedViews::reject);
+  // Views inside a hash set have the hash of the standard view, so they are admitted too.
+  const auto hashed_views = wide_build("HashedViews", CodecAccess::snapshot_members);
+  wide_check(bool(hashed_views), "an unordered_set of views rejected: " + hashed_views.error);
+  // A retained state holds neither: a wide string has no state form, a view borrows.
+  const auto wide_state_schema = build_state_schema(wide_context, *wide_record("WideState"),
+                                             wide_family("wide_schema::WideState"));
+  wide_check(!wide_state_schema, "a wide string state member was accepted");
+  wide_expect(wide_state_schema.error, "wide string state member is unsupported: text",
+              "a wide string in a state");
+  const auto view_state_schema = build_state_schema(wide_context, *wide_record("ViewState"),
+                                             wide_family("wide_schema::ViewState"));
+  wide_check(!view_state_schema, "a view state member was accepted");
+  wide_expect(view_state_schema.error,
+              "unsupported shared state member text: std::string_view refers to borrowed storage",
+              "a view in a state");
+  wide_check(bool(build_state_schema(wide_context, *wide_record("NarrowState"),
+                                     wide_family("wide_schema::NarrowState"))),
+             "a narrow string state member is no longer accepted");
+
   std::array<std::byte, 1024> storage{};
   BoundedProtoWriter writer(storage);
   EncodeBudget budget;

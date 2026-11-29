@@ -299,9 +299,21 @@ class Generator {
       const auto simple = special->getSpecializedTemplate()->getNameAsString();
       if (primary.rfind("std::", 0) == 0) {
         const auto& args = special->getTemplateArgs();
+        if (simple == "basic_string_view") {
+          reason = "a std::basic_string_view member has no owning local value: use the "
+                   "std::basic_string type";
+          return false;
+        }
         if (simple == "basic_string") {
+          // The character types with an EventCodec: char, wchar_t, char16_t and char32_t.
           bool standard = args.size() >= 3 && args[0].getKind() == clang::TemplateArgument::Type &&
-                          args[0].getAsType()->isCharType();
+                          (args[0].getAsType().getCanonicalType()->isSpecificBuiltinType(
+                               clang::BuiltinType::Char_S) ||
+                           args[0].getAsType().getCanonicalType()->isSpecificBuiltinType(
+                               clang::BuiltinType::Char_U) ||
+                           args[0].getAsType()->isWideCharType() ||
+                           args[0].getAsType()->isChar16Type() ||
+                           args[0].getAsType()->isChar32Type());
           for (unsigned i = 1; standard && i < 3; ++i) {
             const auto* parameter =
                 args[i].getKind() == clang::TemplateArgument::Type
@@ -317,7 +329,8 @@ class Generator {
           if (standard) {
             return true;
           }
-          reason = "only narrow std::string has an automatic string codec";
+          reason = "only std::basic_string of char, wchar_t, char16_t or char32_t with the "
+                   "standard traits and allocator has an automatic string codec";
           return false;
         }
         const bool map = simple == "map" || simple == "unordered_map";

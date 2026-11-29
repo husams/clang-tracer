@@ -408,6 +408,11 @@ std::cout << order.cpp_type() << ' ' << id << '\n';)",
      "std::mutex, is partial: is_partial() is true (also for a record that holds a partial one), unavailable() maps "
      "each member left out to the reason, and field() on it throws \"event field was not captured\" with that reason. "
      "A conversion that needs such a member is rejected the same way. "
+     "A std::wstring, std::u16string, std::u32string or a view of one is captured as its code units: "
+     "as<std::wstring>(), as<std::u16string>() and as<std::u32string>() return them exactly (the width of the "
+     "code unit must match), text() returns the string as UTF-8 for display (an invalid code unit becomes U+FFFD), "
+     "and is_string() is true for a narrow or a wide string. as<std::string>() on a wide string throws, and as<>() "
+     "of a std::string_view type is refused at compile time because it would dangle: ask for the std::basic_string type. "
      "For conversion to an application type, see EventRecord.", "EventValue"},
     {"ScalarValue", "The variant returned by argument_value() and result_value() for captured numeric or boolean values.",
      R"(auto e = tracer.batch("results").at(0);

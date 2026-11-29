@@ -177,8 +177,13 @@ inline bool checked_safe(clang::QualType type, std::set<const clang::CXXRecordDe
                  ? args[index].getAsType()
                  : clang::QualType();
     };
-    if (name == "basic_string" || name == "basic_string_view")
-      return !type_arg(0).isNull() && type_arg(0)->isCharType();
+    // The codecs of a string of `char`, wchar_t, char16_t or char32_t have a checked path.
+    if (name == "basic_string" || name == "basic_string_view") {
+      const auto character = type_arg(0);
+      return !character.isNull() &&
+             (character->isCharType() || character->isWideCharType() ||
+              character->isChar16Type() || character->isChar32Type());
+    }
     if (name == "vector") {
       const auto element = type_arg(0);
       return !element.isNull() && !element.getCanonicalType()->isBooleanType() &&
