@@ -2950,6 +2950,77 @@ converts such keys with the codecs of `K`, and the entries keep the order the ma
 Shared-context state (`State<T>`) and retained context payloads still need a key that is an
 integer, a `bool`, an enumeration or a `std::string`.
 
+Standard containers are captured as repeated values of their elements, as a
+member of a record, inside another container or `std::optional`, and as an
+argument or result. `std::array`, `std::vector`, `std::deque`, `std::list`,
+`std::set`, `std::unordered_set`, `std::map` and `std::unordered_map` were the
+only ones; the containers below are captured the same way. Each field has a
+`container_role()`, which says how its elements are ordered and what a typed
+read gives back:
+
+| Container | `container_role()` | Captured as | Order | Typed read |
+| --- | --- | --- | --- | --- |
+| `std::multimap<K, V>` | `multimap` | Entries `{key, value}`, one for each element. A key that occurs twice has two entries. | Ascending by key; equal keys in the order they are stored. | `as<std::multimap<K, V>>()`; equal keys keep that order. |
+| `std::multiset<T>` | `multiset` | The elements, duplicates included. | Ascending; equal elements adjacent. | `as<std::multiset<T>>()` |
+| `std::unordered_multimap<K, V>` | `unordered_multimap` | Entries, as `multimap`. | The bucket order of the target's library: compare as a multiset. | `as<std::unordered_multimap<K, V>>()` |
+| `std::unordered_multiset<T>` | `unordered_multiset` | The elements, duplicates included. | Bucket order. | `as<std::unordered_multiset<T>>()` |
+| `std::forward_list<T>` | `forward_list` | The elements. | Front to back. | `as<std::forward_list<T>>()` |
+| `std::valarray<T>` | `valarray` | The elements. | Index order. | `as<std::valarray<T>>()` |
+| `std::stack<T, C>` | `stack:deque`, `stack:vector` or `stack:list` | The storage of the adaptor, `C`, as it is stored. | Bottom to top: the last element is `top()`. | `as<std::stack<T, C>>()` |
+| `std::queue<T, C>` | `queue:deque` or `queue:list` | The storage. | Front to back: the first element is `front()` and the last is `back()`. | `as<std::queue<T, C>>()` |
+| `std::priority_queue<T, C, Compare>` | `priority_queue:vector` or `priority_queue:deque` | The storage. | The heap order of the target's comparator: the first element is `top()`. It is neither sorted nor the order the queue pops in. | `as<std::priority_queue<T, C, Compare>>()` restores the storage exactly. |
+
+The keys of a `std::multimap` and a `std::unordered_multimap` follow the rule of
+`std::map` and `std::unordered_map` (above): in a value snapshot any key that is
+captured itself, in a retained context payload an integer, a `bool`, an
+enumeration or a `std::string`. A truncation inside the value of such an entry
+names the entry by its index, not by its key, because two entries can share a
+key. `std::multiset` and `std::multimap` need `std::less` and
+`std::unordered_multiset` and `std::unordered_multimap` need `std::hash` and
+`std::equal_to` of the key, and every container the standard allocator; a
+custom one is left out with the reason, naming the member, as it is for the
+containers that were captured before. A `std::unordered_multiset` of records is
+refused like a `std::unordered_set` of records. An adaptor is captured over a
+`std::deque`, `std::vector` or `std::list` (`std::stack`: any of the three;
+`std::queue`: `std::deque` or `std::list`; `std::priority_queue`:
+`std::vector` or `std::deque`) of its element type with the standard
+allocator; any other container is left out as `unsupported adaptor container
+'C': member`. The adaptor is read through the storage it holds: nothing is
+copied, popped or sorted, and the object is not changed.
+
+The comparator of a `std::priority_queue` is not captured. A queue with any
+comparator is captured, and read generically, but the typed read of one whose
+comparator is not an empty, default-constructible class (a lambda, or a class
+with data members) is refused: the import says `std::priority_queue with a
+stateful comparator has no automatic codec: its comparator state is not
+captured (issue #174)`, and `as<>()` fails to compile with the same text. For a
+comparator that is such a class (`std::less`, `std::greater`, a function
+object without state) `as<>()` checks that the storage is a heap under it and
+throws `event priority_queue is not a heap under the requested comparator`
+otherwise. A value of a multimap or multiset that does not convert names the
+entry: `event multimap entry 3: ...`.
+
+A `std::forward_list` has no size: it is walked once and never counted. A list
+with more elements than the element limit of a snapshot (4096; `--vector-elements`
+for a member followed through a pointer, `--max-elements` for an object watch)
+makes the snapshot `LIMIT_EXCEEDED` with the detail `a std::forward_list holds
+more elements than the element limit (its total is unknown)`; a retained
+context payload that can record a truncation says so with the total `unknown`
+(the maximum `uint64`, `kUnknownTotalItems`) instead of a number. Nothing that
+lost elements is reported `COMPLETE`.
+
+These containers are captured in value snapshots (arguments, results and
+receivers, on both routes) and in generic context payloads. Shared-context state
+(`State<T>`) does not admit them: it is refused with `unsupported shared state
+member m: std::multimap is captured in value snapshots and context payloads
+only`. In a member that is followed through a pointer (checked reads), a
+`std::stack`, `std::queue` or `std::priority_queue` over a `std::vector` and a
+`std::valarray` of such a type are verified before they are read, like a
+`std::vector`; the node-based ones (`std::multimap`, `std::multiset`, the
+unordered ones, `std::forward_list` and an adaptor over a `std::deque` or a
+`std::list`) are not, and a member that holds one is not followed unless the
+object is known to be live, as for the containers that were node based before.
+
 There is a 4-KiB payload limit per value, a 16-KiB thread-local capture arena,
 and bounded schema/item/depth limits. Missing, unsupported, truncated, malformed
 or over-budget snapshots throw; a partial snapshot never pretends to hold the

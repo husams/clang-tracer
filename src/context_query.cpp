@@ -35,13 +35,10 @@ private:
 };
 
 bool sequence_role(std::string_view role) noexcept {
-  return role == "vector" || role == "deque" || role == "list" || role == "set" ||
-         role == "unordered_set" || ::tracer::compat::starts_with(role, "array:");
+  return context_engine::is_sequence_role(role);
 }
 
-bool map_role(std::string_view role) noexcept {
-  return role == "map" || role == "unordered_map";
-}
+bool map_role(std::string_view role) noexcept { return context_engine::is_map_role(role); }
 
 // The C++ name of a field: a name that is not a protobuf identifier is carried as the JSON name.
 std::string_view cpp_field_name(const FD *field) noexcept {

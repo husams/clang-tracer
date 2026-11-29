@@ -498,14 +498,13 @@ bool validate_container_roles(const google::protobuf::Descriptor* root,
     }
     const auto path = std::string_view(entry).substr(0, eq),
                role = std::string_view(entry).substr(eq + 1);
-    const bool optional = role == "optional",
-               map = role == "map" || role == "unordered_map";
-    const bool simple = role == "optional" || role == "vector" ||
-                        role == "deque" || role == "list" || role == "set" ||
-                        role == "unordered_set" || role == "map" ||
-                        role == "unordered_map";
+    // An adaptor's role names its underlying container ("stack:vector"); anything else after
+    // the name is unknown.
+    const auto parsed = parse_container_role(role);
+    const bool optional = parsed.kind == RoleClass::optional,
+               map = parsed.kind == RoleClass::map;
     std::size_t array_count = 0;
-    if (!simple && role.rfind("array:", 0) == 0) {
+    if (parsed.kind == RoleClass::array) {
       for (char c : role.substr(6)) {
         if (c < '0' || c > '9' || array_count > 4096) {
           err = "invalid array role cap";
@@ -517,7 +516,7 @@ bool validate_container_roles(const google::protobuf::Descriptor* root,
         err = "array role cap exceeds limit";
         return false;
       }
-    } else if (!simple) {
+    } else if (parsed.kind == RoleClass::unknown) {
       err = "unknown container role";
       return false;
     }
@@ -696,13 +695,11 @@ bool validate_container_roles_proto(const google::protobuf::FileDescriptorSet& s
     }
     const std::string_view path(entry.data(), eq),
         role(entry.data() + eq + 1, entry.size() - eq - 1);
-    const bool optional = role == "optional",
-               map = role == "map" || role == "unordered_map";
-    const bool simple = optional || role == "vector" || role == "deque" ||
-                        role == "list" || role == "set" ||
-                        role == "unordered_set" || map;
+    const auto parsed = parse_container_role(role);
+    const bool optional = parsed.kind == RoleClass::optional,
+               map = parsed.kind == RoleClass::map;
     std::size_t cap = 0;
-    if (!simple && role.rfind("array:", 0) == 0) {
+    if (parsed.kind == RoleClass::array) {
       const auto digits = role.substr(6);
       if (!canonical_decimal(digits)) {
         err = "invalid array role cap";
@@ -719,7 +716,7 @@ bool validate_container_roles_proto(const google::protobuf::FileDescriptorSet& s
         err = "array cap exceeds limit";
         return false;
       }
-    } else if (!simple) {
+    } else if (parsed.kind == RoleClass::unknown) {
       err = "unknown container role";
       return false;
     }

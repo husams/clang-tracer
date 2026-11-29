@@ -2,6 +2,7 @@
 #include "object_snapshot.hpp"
 #include "tracer/protocol.hpp"
 #include "bounded_proto.hpp"
+#include "context_schema.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -187,7 +188,7 @@ class SnapshotDecoder {
         const auto role = roles_.find(child);
         const bool child_map =
             field->is_repeated() && role != roles_.end() &&
-            (role->second == "map" || role->second == "unordered_map");
+            tracer::context_engine::is_map_role(role->second);
         if (field->is_repeated() && !child_map)
           child += "/value";
         const auto child_role = roles_.find(child);
@@ -289,8 +290,7 @@ class SnapshotDecoder {
               : std::string();
       const auto parent_role = roles_.find(parent_path);
       if (repeated && parent_role != roles_.end() &&
-          (parent_role->second == "map" ||
-           parent_role->second == "unordered_map")) {
+          tracer::context_engine::is_map_role(parent_role->second)) {
         const auto *key = type->FindFieldByNumber(1),
                    *value = type->FindFieldByNumber(2);
         if (!key || !value)
@@ -733,7 +733,7 @@ class ReceiverDelta {
       if (role != after.container_role())
         gap(path, "incompatible container roles");
       else
-        array(path, before, after, role == "map" || role == "unordered_map");
+        array(path, before, after, tracer::context_engine::is_map_role(role));
       return;
     }
     const auto old = delta_scalar(before), next = delta_scalar(after);
