@@ -77,7 +77,7 @@ api::ObjectWatchStatus preview_snapshots(const api::ObjectWatchRequest &request,
     auto selected = std::string_view(request.concrete_type());
     if (::tracer::compat::starts_with(selected, "::"))
       selected.remove_prefix(2);
-    if (!prepared::is_typed_version(method.format_version()) || method.ByteSizeLong() > 65536 ||
+    if (!prepared::is_typed_version(method.format_version()) ||
         method.module_sha256().size() != 32 || method.signature().kind() != api::METHOD ||
         receiver != selected || method.header_types().receiver_volatile())
       throw std::invalid_argument("method snapshot requires a pinned typed receiver adapter");

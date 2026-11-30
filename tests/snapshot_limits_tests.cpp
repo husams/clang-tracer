@@ -56,6 +56,23 @@ int main() {
   require(find_limit("follow-depth")->maximum == kMaxFollowDepth, "follow-depth maximum");
   require(find_limit("snapshot-slice")->maximum == kMaxSliceBytes, "slice maximum");
 
+  // The nesting of one payload: a run-time option, from one level to what the codec holds.
+  const auto *depth_spec = find_limit("snapshot-depth");
+  require(depth_spec && !depth_spec->prepare_time, "snapshot-depth is a run-time option");
+  require(std::string(depth_spec->env) == "TRACER_PREPARE_SNAPSHOT_DEPTH", "snapshot-depth env");
+  require(depth_spec->minimum == 1 && depth_spec->maximum == kMaxSnapshotDepth &&
+              kMaxSnapshotDepth == 64,
+          "snapshot-depth range");
+  require(default_limit("snapshot-depth") == 32 && kDefaultSnapshotDepth == 32,
+          "snapshot-depth default");
+  require(parse_limit(*depth_spec, "unlimited") == 64, "snapshot-depth unlimited is 64");
+  require(error_of(*depth_spec, "0") == "--snapshot-depth must be between 1 and 64 (or unlimited): 0",
+          "snapshot-depth refuses 0");
+  require(error_of(*depth_spec, "65") == "--snapshot-depth must be between 1 and 64 (or unlimited): 65",
+          "snapshot-depth refuses 65");
+  require(error_of(*depth_spec, "off").find("invalid --snapshot-depth") != std::string::npos,
+          "snapshot-depth has no off");
+
   // defaults, then the package, then the probe
   const SnapshotLimits defaults = resolve_limits(nullptr, nullptr);
   require(defaults.follow_depth == 3 && defaults.follow_members == 48 &&
@@ -73,6 +90,11 @@ int main() {
   require(layered.string_bytes == 0, "probe wins over the package");
   require(layered.follow_members == kUnlimited, "unlimited reaches the generated code");
   require(layered.checked_reads == 256, "untouched options keep the default");
+  require(layered.snapshot_depth == 32, "the depth keeps its default");
+  require(set_limit(prepared, "snapshot-depth", "20") && set_limit(probe, "snapshot-depth", "unlimited"),
+          "set snapshot-depth");
+  require(resolve_limits(&prepared, nullptr).snapshot_depth == 20, "package sets the depth");
+  require(resolve_limits(&prepared, &probe).snapshot_depth == 64, "probe sets the depth");
 
   // A string must fit its payload, a payload its arena.
   clangtracer::v1::SnapshotLimits wide;

@@ -2535,6 +2535,7 @@ the event or the prepare output says which option to raise.
 | `--snapshot-reserve` | `TRACER_PREPARE_SNAPSHOT_RESERVE` | prepare tool, `%probe prepare`, `%probe inject` | 8192 | 0-4294967295 | Bytes of the per-thread storage that members captured at entry leave for the roots encoded later (a result, nested calls). |
 | `--snapshot-arena` | `TRACER_PREPARE_SNAPSHOT_ARENA` | prepare tool, `%probe prepare`, `%probe inject` | 16384 | 16384-4294967295 | Per-thread storage for all snapshots of a call. Never shrinks: the largest request of any installed probe wins. At least one slice. |
 | `--snapshot-slice` | `TRACER_PREPARE_SNAPSHOT_SLICE` | prepare tool, `%probe prepare`, `%probe inject` | 4096 | 4096-65536 | Bytes of one snapshot payload. Never shrinks: the largest request wins. |
+| `--snapshot-depth` | `TRACER_PREPARE_SNAPSHOT_DEPTH` | prepare tool, `%probe prepare`, `%probe inject` | 32 | 1-64 | Nested levels (records, containers, smart pointers) one snapshot payload may hold. Each record, container and smart pointer counts one level, and so does the scalar at the bottom: with the default, a chain of 31 records ending in an `int` is captured and one more record is `LIMIT_EXCEEDED`. An object a smart pointer owns below the limit is left out instead. |
 
 Besides these, `--no-automatic-members` (prepare tool flag, `%probe prepare`
 option, or `TRACER_PREPARE_AUTOMATIC_MEMBERS=off`) follows no member
@@ -2548,13 +2549,22 @@ where the range starts at 0, `off` (0). A value outside the range is refused
 with the range, for example `--follow-depth must be between 0 and 40 (or
 unlimited): 99`. A prepare-time option shapes the package, so `%probe inject`
 can only lower what the package discovered; the other options can be given at
-either step, and the one given at `%probe inject` wins. The three maxima that are
+either step, and the one given at `%probe inject` wins. The maxima that are
 not "as large as the option holds" are forced by something else:
 
 - `--snapshot-slice` 65536 and, through it, `--string-bytes`: a payload is one
   string field of the event, which the event writer bounds at 64 KiB
   (`limits.string_bytes` in `src/context_capture.cpp`). The whole event is also
   bounded by the server's `--context-event-bytes` (default 256 KiB).
+- `--snapshot-depth` 64: the capture writer nests at most 64 messages
+  (`max_capture_depth` in `src/bounded_proto.hpp`), and the protobuf parser, which
+  reads the payload in the REPL, refuses more than 100 nested messages. The
+  capture path and the reader are sized for it. A type nested by value more than
+  64 levels deep is `UNSUPPORTED` when the probe is installed: `schema nesting
+  limit exceeded: a snapshot carries at most 64 nested levels`. A chain of 63
+  records ending in an `int` is 64 levels and is captured; 64 records and an
+  `int` are refused. A map takes two levels for each map (the member and the
+  value).
 - `--follow-depth` 40: every followed level nests two protobuf messages in the
   event, and the protobuf parser refuses more than 100 levels when the server
   and the REPL read it. Measured end to end, a chain arrives up to 49 levels in
@@ -2578,7 +2588,9 @@ handle example (`examples/prepared-injectors/handle`):
 or `TRACER_PREPARE_FOLLOW_DEPTH=5` in the environment of the REPL or of
 `clang-tracer-prepare-injectors-native`.
 
-What you see when a limit cuts something:
+What you see when a limit cuts something (the `--snapshot-depth` rows are on
+the next lines; the size of a whole record is covered in
+[Wide and deeply nested records](#wide-and-deeply-nested-records)):
 
 | Cut | Where | Text |
 | --- | --- | --- |
@@ -2595,7 +2607,7 @@ What you see when a limit cuts something:
 | Member does not fit the slice | field `<field>_snapshot_cut` | `a followed member does not fit the snapshot payload: raise --snapshot-slice or --snapshot-arena` |
 | No storage left for a member | field `<field>_snapshot_cut` | `no snapshot storage was left for a followed member: raise --snapshot-arena or lower --snapshot-reserve` |
 | Member does not fit the event (shared-context events) | field `<field>_snapshot_cut` | `the followed member did not fit the event: raise --context-event-bytes of the server` |
-| An object a smart pointer owns is nested deeper than the snapshot depth limit | field `snapshot_cut` of the root (`<field>_snapshot_cut` in a followed member); `omitted` of the pointer is `depth` | `objects owned by smart pointers were left out at the snapshot depth limit (their pointers say omitted: depth)` |
+| An object a smart pointer owns is nested deeper than the snapshot depth limit | field `snapshot_cut` of the root (`<field>_snapshot_cut` in a followed member); `omitted` of the pointer is `depth` | `objects owned by smart pointers were left out at the snapshot depth limit (their pointers say omitted: depth): raise --snapshot-depth` |
 | An object a smart pointer owns does not fit the payload | same; `omitted` is `bytes` | `objects owned by smart pointers did not fit the snapshot payload and were left out (their pointers say omitted: bytes): raise --snapshot-slice or --snapshot-arena` |
 | An object a smart pointer owns holds more elements, or a longer string, than the snapshot allows | same; `omitted` is `elements` or `string` | `objects owned by smart pointers were left out at the snapshot element limit (their pointers say omitted: elements)`; in a followed member the text names `--vector-elements` or `--string-bytes` |
 
@@ -2603,14 +2615,53 @@ What you see when a limit cuts something:
 `event.result_snapshot().field("_chain_snapshot_cut")` reads it; a cut inside a
 nested member sits in that member's record.
 
+#### Wide and deeply nested records
+
+A record of any number of fields is captured, on the direct and on the prepared
+route, as an argument, a receiver or a result. The number of fields (counted
+over the whole value, so three members of 64, 64 and 4 fields are as good as one
+record of 132), the size of the generated descriptor, the length of the names and
+the number of containers have no limit of their own. A value is bounded by
+the size of what it holds, and each of those bounds is an option:
+
+| What ran out | Option | What the event says |
+| --- | --- | --- |
+| Payload bytes (the record needs about 3 to 5 bytes per `int` field) | `--snapshot-slice` (largest 65536) and `--snapshot-arena` | `LIMIT_EXCEEDED`: `snapshot exceeds byte budget: raise --snapshot-slice (and --snapshot-arena)` |
+| Levels of nesting | `--snapshot-depth` (1-64, default 32) | `LIMIT_EXCEEDED`: `snapshot exceeds depth budget: raise --snapshot-depth` |
+| Bytes of the event (shared-context events) | `--context-event-bytes` of the server (default 256 KiB) | the value is replaced by `LIMIT_EXCEEDED`: `the value did not fit the event: raise --context-event-bytes of the server`; the rest of the event is kept |
+
+Measured: a record of 4096 `int` fields takes about 14 KB of payload
+(`--snapshot-slice 14848` captured it, 12288 did not); 5000 fields take about
+18 KB (18432 captured it, 17920 did not). Raise both on `%probe inject`, for
+example `--snapshot-slice 20480 --snapshot-arena 40960`.
+
+The descriptor, the container roles and the record types of the value travel in
+every event that carries it, so a record with thousands of fields makes a larger
+event than its values alone: raise `--context-event-bytes` of the server when a
+shared-context event carries one.
+
+Two bounds come from the wire format and have no option. A type nested by value
+more than 64 levels deep (counted as for `--snapshot-depth`; 64 records and an
+`int` are 65) is `UNSUPPORTED` when the probe is installed (see
+`--snapshot-depth` above). On the direct route the server also sends the DWARF
+description of each record to the REPL, and protobuf refuses a message nested
+more than 100 levels; a record takes two (field and record), so a record nested
+more than 44 records deep (`kMaxDescribedRecordNesting`, with slack for the
+messages that wrap it) is described by its size and alignment only, and its
+members are not compared with the header. It is still captured. A record has field numbers 1 to 18999, because
+protobuf reserves 19000 to 19999 for itself, and every member takes one,
+including the members left out and those of its base classes: a record with more
+is `UNSUPPORTED` with `record has more members than protobuf field numbers below
+19000 allow: TYPE`.
+
 #### Records that contain themselves
 
 A record may contain itself: a tree node with a `std::vector` of its own type,
 a list node that owns the next one through `std::unique_ptr`, nodes that share
 each other through `std::shared_ptr`, or records that contain each other. The
 type does not bound such a value, so the capture is bounded by what it copies:
-the nesting depth (32 levels in an event snapshot), the element and byte budgets
-and the payload size. A record nested by value (`std::vector<Node> kids`, a
+the nesting depth (`--snapshot-depth`, 32 levels by default), the element and
+byte budgets and the payload size. A record nested by value (`std::vector<Node> kids`, a
 `std::map` of the record) is captured on both routes; one that recurs through a
 smart pointer needs a prepared package, like every smart pointer member.
 
@@ -2636,8 +2687,8 @@ of the eleventh has `address` of the twelfth, no `value` and `omitted` `depth`,
 and the argument has `snapshot_cut`. Each list node takes three levels (the
 pointer, its optional value and the node), a tree node nested by value takes
 one. A value nested by value deeper than the depth limit has no pointer to cut
-at and is reported as `LIMIT_EXCEEDED` (`snapshot exceeds depth budget`), as
-before.
+at and is reported as `LIMIT_EXCEEDED` (`snapshot exceeds depth budget: raise
+--snapshot-depth`).
 
 A string longer than the string limit of the snapshot is reported as
 `LIMIT_EXCEEDED` too: `snapshot exceeds string budget: a string holds more than N
@@ -2890,8 +2941,9 @@ previous options; the existing before-first-C++-cell configuration rule applies.
 
 Automatic mappings require accessible default/move construction and destruction,
 public assignable supported fields, and no inheritance, unions or bit-fields.
-Generation is bounded to 128 records, 128 fields per record and 60 KiB of source;
-select fewer roots with `--type` when necessary. Use `%help cpp` for commands.
+Generation is bounded to 128 records; select fewer roots with `--type` when
+necessary. A record may have any number of fields and the generated source has
+no size limit. Use `%help cpp` for commands.
 
 Manual mappings remain available when you want explicit control:
 

@@ -59,7 +59,7 @@ struct EncodeBudget {
   const char *cut = nullptr;
   bool truncated = false;
   CaptureLimits limits{};
-  std::array<PathStep, max_capture_depth> path{};
+  std::array<PathStep, max_capture_path> path{};
   Truncation truncation = nullptr;
   void *truncation_context = nullptr;
   const char *failure = nullptr;

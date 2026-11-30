@@ -1963,6 +1963,199 @@ struct ScalarState : tracer::shared_state<Scope> { std::map<std::string, int> m;
 }
 } // namespace
 
+// A value snapshot has no ceiling on the size of its schema: any number of fields, in one
+// record or spread over members, long names, and nesting up to what the codec holds. The
+// limits of a context-state schema are what they were.
+void verify_wide_record_schema(const std::vector<std::string> &arguments) {
+  const auto check = [](bool ok, const std::string &what) {
+    if (!ok)
+      throw std::runtime_error("wide record schema: " + what);
+  };
+  std::ostringstream text;
+  text << "#include <map>\n#include <vector>\nnamespace wide {\n";
+  const auto record = [&](const std::string &name, std::size_t count, const std::string &prefix,
+                          const char *type = "int") {
+    text << "struct " << name << " {";
+    for (std::size_t i = 1; i <= count; ++i)
+      text << ' ' << type << ' ' << prefix << i << ';';
+    text << " };\n";
+  };
+  for (const auto count : {127u, 128u, 129u, 300u, 5000u, 8193u, 18999u, 19000u})
+    record("W" + std::to_string(count), count, "f");
+  record("PartA", 64, "a");
+  record("PartB", 64, "b");
+  record("PartC", 4, "c");
+  text << "struct Sum135 { PartA a; PartB b; PartC c; };\n";
+  text << "struct LongNames {";
+  for (int i = 1; i <= 64; ++i)
+    text << " int customer_account_available_balance_minor_units_in_settlement_currency_"
+         << (i < 10 ? "0" : "") << i << ';';
+  text << " };\n";
+  record("Vectors9000", 9000, "v", "std::vector<int>");
+  // D0 holds an int; Dn holds a Dn-1 by value, so Dn has n + 1 records inside it.
+  text << "struct D0 { int v = 0; };\n";
+  for (int i = 1; i <= 70; ++i)
+    text << "struct D" << i << " { D" << i - 1 << " d; };\n";
+  // A map by value takes three steps of the capture path for two levels of depth, and a map in a
+  // map two for one: Qk holds a map of Qk-1, MMn holds n maps in each other.
+  text << "struct Q0 { int v = 0; };\n";
+  for (int i = 1; i <= 33; ++i)
+    text << "struct Q" << i << " { std::map<int, Q" << i - 1 << "> m; };\n";
+  for (const int n : {62, 63}) {
+    text << "struct MM" << n << " { ";
+    for (int i = 0; i < n; ++i)
+      text << "std::map<int, ";
+    text << "int";
+    for (int i = 0; i < n; ++i)
+      text << ">";
+    text << " m; };\n";
+  }
+  text << "}\n";
+  auto ast = clang::tooling::buildASTFromCodeWithArgs(text.str(), arguments, "wide-record-fixture.cc");
+  check(ast && !ast->getDiagnostics().hasErrorOccurred(), "the fixture did not parse");
+  auto &context = ast->getASTContext();
+  const auto type_of = [&](const std::string &name) {
+    SchemaRecordFinder finder;
+    finder.name = "wide::" + name;
+    finder.TraverseDecl(context.getTranslationUnitDecl());
+    check(finder.record != nullptr, "fixture record missing: " + name);
+    return clang::QualType(finder.record->getTypeForDecl(), 0);
+  };
+  // The call shape of prepare_schema in value_snapshot_codegen.cpp.
+  const auto build = [&](const std::string &name, SchemaLimits limits,
+                         CodecAccess access = CodecAccess::snapshot_members) {
+    StateFamilyKey family;
+    family.source_lineage_id[0] = 0x2f;
+    family.cpp_state_type = "wide::" + name;
+    family.cpp_scope_type = "tracer::EventValueSnapshot";
+    return build_payload_schema(context, type_of(name), family, limits, access, {},
+                                SchemaRecursion::allow, SchemaBorrowedViews::allow,
+                                SchemaMapKeys::any);
+  };
+  const auto fields_of = [&](const SchemaResult &built) {
+    google::protobuf::FileDescriptorSet files;
+    check(files.ParseFromString(built.record->descriptor_set), "descriptor does not parse");
+    std::size_t count = 0;
+    for (const auto &file : files.file())
+      for (const auto &message : file.message_type())
+        count += static_cast<std::size_t>(message.field_size());
+    return count;
+  };
+  const auto unbounded = SchemaLimits::value_snapshot();
+
+  // Any number of fields, up to the numbers protobuf has; the wrapper adds one field.
+  for (const std::size_t count : {127u, 128u, 129u, 300u, 5000u, 8193u, 18999u}) {
+    const auto name = "W" + std::to_string(count);
+    const auto built = build(name, unbounded);
+    check(bool(built), name + " was refused: " + built.error);
+    check(fields_of(built) == count + 1, name + " lost fields in its descriptor");
+    check(built.record->root->fields.at(0).message->fields.size() == count,
+          name + " lost fields in its schema");
+  }
+  // The members of three records add up; no one of them is large.
+  const auto sum = build("Sum135", unbounded);
+  check(bool(sum), "Sum135 was refused: " + sum.error);
+  check(fields_of(sum) == 1 + 3 + 64 + 64 + 4, "Sum135 lost fields in its descriptor");
+  // 64 ordinary long names make a descriptor above 4096 bytes.
+  const auto names = build("LongNames", unbounded);
+  check(bool(names), "LongNames was refused: " + names.error);
+  check(fields_of(names) == 65 && names.record->descriptor_set.size() > 4096,
+        "LongNames is not above the old descriptor limit");
+  // Every container is a role, and there is no limit to them.
+  const auto vectors = build("Vectors9000", unbounded);
+  check(bool(vectors) && vectors.record->container_roles.size() == 9000,
+        "Vectors9000 was refused or lost roles: " + vectors.error);
+  auto few_roles = unbounded;
+  few_roles.roles = 8192;
+  const auto refused_roles = build("Vectors9000", few_roles);
+  check(!refused_roles && refused_roles.error == "container role count exceeds limit",
+        "the role limit is not applied when it is set: " + refused_roles.error);
+
+  // The codec renders for the widest record, one field number per member.
+  const auto codec = render_payload_codec_source(context, type_of("W5000"), CodecAccess::snapshot_members,
+                                                 {}, SchemaRecursion::allow, SchemaBorrowedViews::allow,
+                                                 SchemaMapKeys::any, SchemaPolicies::any, unbounded);
+  check(bool(codec), "the codec of W5000 was refused: " + codec.error);
+  std::size_t encoded = 0;
+  for (std::size_t at = codec.source.find("encode_value(w, field_number++"); at != std::string::npos;
+       at = codec.source.find("encode_value(w, field_number++", at + 1))
+    ++encoded;
+  check(encoded == 5000, "the codec of W5000 encodes " + std::to_string(encoded) + " members");
+
+  // More members than protobuf numbers below 19000: a hard error that says so.
+  const auto numbering = build("W19000", unbounded);
+  check(!numbering && numbering.error ==
+                          "record has more members than protobuf field numbers below 19000 "
+                          "allow: wide::W19000",
+        "W19000 was not refused for its numbering: " + numbering.error);
+  const auto numbering_codec =
+      render_payload_codec_source(context, type_of("W19000"), CodecAccess::snapshot_members, {},
+                                  SchemaRecursion::allow, SchemaBorrowedViews::allow,
+                                  SchemaMapKeys::any, SchemaPolicies::any, unbounded);
+  check(!numbering_codec && numbering_codec.error == numbering.error,
+        "the codec and the schema disagree about W19000: " + numbering_codec.error);
+
+  // Nesting by value: Dn holds n + 1 records and an int, which are n + 2 levels of the capture,
+  // and the capture holds 64. So D62 is the deepest type, the one at 64 levels.
+  for (const int n : {16, 18, 62}) {
+    const auto name = "D" + std::to_string(n);
+    const auto built = build(name, unbounded);
+    check(bool(built), name + " was refused: " + built.error);
+    check(fields_of(built) == static_cast<std::size_t>(n) + 2, name + " lost levels");
+    const auto rendered = render_payload_codec_source(
+        context, type_of(name), CodecAccess::snapshot_members, {}, SchemaRecursion::allow,
+        SchemaBorrowedViews::allow, SchemaMapKeys::any, SchemaPolicies::any, unbounded);
+    check(bool(rendered), name + " has no codec: " + rendered.error);
+  }
+  const std::string depth_message =
+      "schema nesting limit exceeded: a snapshot carries at most 64 nested levels";
+  for (const char *name : {"D63", "D64", "D70"}) {
+    const auto built = build(name, unbounded);
+    check(!built && built.error == depth_message, std::string(name) + " built: " + built.error);
+    const auto rendered = render_payload_codec_source(
+        context, type_of(name), CodecAccess::snapshot_members, {}, SchemaRecursion::allow,
+        SchemaBorrowedViews::allow, SchemaMapKeys::any, SchemaPolicies::any, unbounded);
+    check(!rendered && rendered.error == depth_message,
+          std::string("the codec of ") + name + " was made: " + rendered.error);
+  }
+
+  // The same levels through maps: Qk is 2k + 2 levels (k maps and their values, the root and an
+  // int), MMn is n + 2. The deepest that builds is Q31 and MM62; the next is refused with the
+  // nesting message. What the schema accepts the capture and the reader hold at 64 levels
+  // (tests/repl_recursive_snapshots.cpp).
+  for (const char *name : {"Q31", "MM62"}) {
+    const auto built = build(name, unbounded);
+    check(bool(built), std::string(name) + " was refused: " + built.error);
+  }
+  for (const char *name : {"Q32", "Q33", "MM63"}) {
+    const auto built = build(name, unbounded);
+    check(!built && built.error == depth_message, std::string(name) + " built: " + built.error);
+  }
+
+  // The limits of a context-state schema (public members, default limits) are what they were.
+  const auto retained = build("W8193", SchemaLimits{}, CodecAccess::public_members);
+  check(!retained && retained.error == "schema field limit exceeded",
+        "the field limit of a state schema changed: " + retained.error);
+  const auto retained_depth = build("D40", SchemaLimits{}, CodecAccess::public_members);
+  check(!retained_depth && retained_depth.error == "schema nesting limit exceeded",
+        "the nesting limit of a state schema changed: " + retained_depth.error);
+  const auto retained_names = build("LongNames", [] {
+    SchemaLimits limits;
+    limits.descriptor_bytes = 4096;
+    return limits;
+  }(), CodecAccess::public_members);
+  check(!retained_names && retained_names.error == "descriptor bundle exceeds limit",
+        "the descriptor limit of a state schema changed: " + retained_names.error);
+  const auto retained_count = build("W129", [] {
+    SchemaLimits limits;
+    limits.fields = 128;
+    return limits;
+  }(), CodecAccess::public_members);
+  check(!retained_count && retained_count.error == "schema field limit exceeded",
+        "an explicit field limit is not applied: " + retained_count.error);
+}
+
+
 void verify_context_schema() {
   std::ifstream fixture(TRACER_TEST_SOURCE_DIR
                         "/tests/fixtures/shared_context_nested.cpp");
@@ -4050,6 +4243,7 @@ struct StateSetFnPtr : tracer::shared_state<Scope> { std::set<int, bool (*)(int,
   verify_context_schema_roundtrip();
   verify_partial_schema(arguments);
   verify_repeated_base_schema(arguments);
+  verify_wide_record_schema(arguments);
 }
 } // namespace tracer::context_engine
 

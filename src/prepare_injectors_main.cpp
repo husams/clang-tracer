@@ -60,7 +60,7 @@ int main(int argc, char **argv) {
                      "[--no-automatic-members] [--follow-depth N] [--follow-members N] "
                      "[--record-members N] [--nested-depth N] [--string-bytes N] "
                      "[--vector-elements N] [--checked-reads N] [--snapshot-reserve N] "
-                     "[--snapshot-arena N] [--snapshot-slice N] [--extra-arg ARG]...\n"
+                     "[--snapshot-arena N] [--snapshot-slice N] [--snapshot-depth N] [--extra-arg ARG]...\n"
                      "ELF preparation: --selector SELECTOR --signature TYPE "
                      "--module ELF --output NEW_DIRECTORY [--member] [--metadata-only]\n"
                      "Indexed preparation: --selector SELECTOR --module-index INDEX "

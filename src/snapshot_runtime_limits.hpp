@@ -13,6 +13,12 @@ inline constexpr std::uint32_t kDefaultArenaBytes = 16 * 1024;
 inline constexpr std::uint32_t kDefaultSliceBytes = 4096;
 inline constexpr std::uint32_t kDefaultMemberLimit = 128;
 inline constexpr std::uint32_t kDefaultFollowDepth = 3;
+// Levels of nesting (records, containers, smart pointers, and the scalar at the bottom) one snapshot
+// payload may hold. The writer nests at most this many messages and the capture path and the reader
+// of the payload are sized for it (context_engine::max_capture_depth, max_capture_path and
+// max_decode_depth; checked in value_snapshot_codegen.cpp).
+inline constexpr std::uint32_t kDefaultSnapshotDepth = 32;
+inline constexpr std::uint32_t kMaxSnapshotDepth = 64;
 // One payload is a single string field of the event, which the event writer
 // bounds at 64 KiB (context_capture.cpp, limits.string_bytes).
 inline constexpr std::uint32_t kMaxSliceBytes = 64 * 1024;

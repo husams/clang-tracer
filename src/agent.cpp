@@ -22,6 +22,7 @@
 #include <fcntl.h>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -9072,10 +9073,17 @@ void copy_value_snapshot(const tracer::ValueSnapshot &in,
   if (in.status != tracer::ValueSnapshot::Complete &&
       in.status != tracer::ValueSnapshot::Partial)
     return;
-  if (!in.descriptor || !in.root_type || in.descriptor_size > 4096 ||
+  // The descriptor, roles and record types are schema text from the generated code; the
+  // checks are for a damaged structure, not for a size the schema is allowed to have. Each role
+  // names a field and each record type a message of the descriptor, so neither is more than
+  // the descriptor has bytes, and a string field holds at most an int of bytes.
+  constexpr std::size_t protobuf_length = std::numeric_limits<int>::max();
+  if (!in.descriptor || !in.root_type || in.descriptor_size > protobuf_length ||
       in.payload_size > tracer::snapshot_slice_request().load() ||
       (!in.payload && in.payload_size != 0) ||
-      in.container_role_count > 128 || in.record_type_count > 128 ||
+      (in.container_role_count && !in.container_roles) ||
+      in.container_role_count > in.descriptor_size ||
+      (in.record_type_count && !in.record_types) || in.record_type_count > in.descriptor_size ||
       (in.unavailable_count && !in.unavailable) ||
       (in.member_count && (!member_depth || !in.members ||
                            in.member_count > tracer::snapshot_member_request().load()))) {

@@ -138,7 +138,8 @@ void emit_recursive_snapshots(const char *path) {
          "  const char *const *types;\n  std::size_t type_count;\n};\n";
   std::vector<clang::QualType> roots;
   for (const char *name :
-       {"TreeNode", "ListNode", "SharedNode", "Folder", "Hidden", "Grid", "Holder", "Vault"}) {
+       {"TreeNode", "ListNode", "SharedNode", "Folder", "Hidden", "Grid", "Holder", "Vault",
+        "MapChain31"}) {
     Found finder;
     finder.wanted = std::string("recursive_fixture::") + name;
     finder.TraverseDecl(ast->getASTContext().getTranslationUnitDecl());
@@ -151,10 +152,7 @@ void emit_recursive_snapshots(const char *path) {
     family.cpp_state_type = finder.wanted;
     family.cpp_scope_type = "tracer::EventValueSnapshot";
     // The limits of a value snapshot (value_snapshot_codegen.cpp).
-    SchemaLimits limits;
-    limits.descriptor_bytes = 4096;
-    limits.fields = 128;
-    limits.depth = 16;
+    const auto limits = SchemaLimits::value_snapshot();
     const auto schema =
         build_payload_schema(ast->getASTContext(), type, std::move(family), limits,
                              CodecAccess::snapshot_members, {}, SchemaRecursion::allow);

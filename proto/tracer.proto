@@ -292,6 +292,7 @@ message SnapshotLimits {
   optional uint32 member_reserve = 8;
   optional uint32 arena_bytes = 9;
   optional uint32 slice_bytes = 10;
+  optional uint32 snapshot_depth = 11;
 }
 
 message PreparedStorageRecord {

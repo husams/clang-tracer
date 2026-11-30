@@ -16,6 +16,15 @@ namespace tracer::context_engine {
 inline constexpr int kEnumTypeOption = 50181, kEnumeratorOption = 50182;
 
 inline constexpr std::size_t max_capture_depth = 64;
+// Steps of the capture path at the deepest capture. Most levels take one step (a member, a
+// container element); a map level takes three for two levels of depth (the member, the selector of
+// the entry, the value) and a map or a container inside a container takes two steps for one level
+// of depth, so the path is never more than twice the depth; the key of an entry adds two steps
+// for a moment. Every push of EncodeBudget is one of these (context_codec.hpp).
+inline constexpr std::size_t max_capture_path = 2 * max_capture_depth + 4;
+// The reader counts a level for the record, the member, the element and the entry, up to two per
+// level of depth (a map inside a map: the entry and the value), and the same four more.
+inline constexpr std::size_t max_decode_depth = 2 * max_capture_depth + 4;
 inline constexpr std::size_t max_capture_items = 65536;
 
 enum class CaptureStatus {

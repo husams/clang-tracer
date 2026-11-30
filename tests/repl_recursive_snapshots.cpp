@@ -7,6 +7,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 // clang-format off
@@ -502,6 +503,36 @@ void depth_cut() {
           "a by-value tree deeper than the depth budget was reported as captured");
 }
 
+// The deepest types the schema accepts are captured at --snapshot-depth 64 and read back, the
+// path of the capture (three steps for two levels in a chain of maps) and the reader holding what
+// the depth allows (issue #172). Maps inside maps (two steps for one level) are only checked for
+// their schema: the codec of 62 of them takes the compiler more than half an hour.
+template <class T> auto fill_chain(T &node, int) -> decltype((void)node.v, void()) { node.v = 99; }
+template <class T> auto fill_chain(T &node, long) -> decltype((void)node.m, void()) {
+  fill_chain(node.m[7], 0);
+}
+void deepest_maps() {
+  CaptureLimits wide;
+  wide.depth = max_capture_depth;
+  MapChain31 chain;
+  fill_chain(chain, 0);
+  const auto captured = capture(chain, wide);
+  require(captured.ok, "a chain of 31 maps was not captured at the largest depth: " + captured.failure);
+  const EventValue chain_value = decode(generated::MapChain31, captured.payload);
+  const EventValue *at = &chain_value;
+  for (int level = 0; level < 31; ++level) {
+    const auto &entries = at->field("m");
+    require(entries.size() == 1 && entries.at(0).field("key").as<int>() == 7,
+            "an entry of the chain of maps differs");
+    at = &entries.at(0).field("value");
+  }
+  require(at->field("v").as<int>() == 99, "the innermost value of the chain of maps differs");
+  // At the default depth the same chain stops.
+  const auto stopped = capture(chain);
+  require(!stopped.ok && stopped.failure == "snapshot exceeds depth budget",
+          "a chain of 31 maps was captured at the default depth");
+}
+
 // The byte, element and string budgets cut at the pointer whose object did not
 // fit; the rest of the capture is kept.
 void other_budget_cuts() {
@@ -631,6 +662,7 @@ int main() {
     nested_containers();
     cycles_and_aliases();
     depth_cut();
+    deepest_maps();
     other_budget_cuts();
     many_pointees();
     std::cout << "recursive snapshots: ok\n";

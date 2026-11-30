@@ -29,6 +29,9 @@
 
 namespace tracer_repl {
 namespace {
+// Members up to which a record is mapped by an EventRecord tuple; see the decode below.
+constexpr std::size_t kTupleMappingMembers = 128;
+
 using Record = clang::CXXRecordDecl;
 using DestructorGroups = std::set<std::vector<std::string>>;
 
@@ -734,10 +737,6 @@ class Generator {
       if (field->isUnnamedBitField()) {
         continue;
       }
-      if (fields.size() == 128) {
-        reason = "more than 128 fields";
-        return false;
-      }
       fields.push_back({field, owner, field->getNameAsString(),
                         base_offset + ast_.getASTRecordLayout(record).getFieldOffset(
                                           field->getFieldIndex()) / ast_.getCharWidth()});
@@ -1329,13 +1328,20 @@ public:
       if (mapping.reconstructed) {
         continue;
       }
-      if (!mapping.constructor_arguments.empty()) {
+      // A record of many members is decoded by a statement per member: the tuple of an
+      // EventRecord takes the compiler more time than the C++ check allows from a few hundred
+      // members on (a 300-member tuple did not compile in 15 s), the statements grow linearly.
+      const bool member_statements = mapping.constructor_arguments.empty() &&
+                                     mapping.fields.size() > kTupleMappingMembers;
+      if (!mapping.constructor_arguments.empty() || member_statements) {
         code << "template<> struct tracer_repl::EventCodec<::" << type << "> {\n"
              << "static ::" << type << " decode(const EventValue& value) {\n"
              << "if (!value.matches_record_type(" << std::quoted(type) << ")) "
              << "throw std::invalid_argument(\"event record type mismatch: \" + value.cpp_type());\n";
         if (mapping.returns_prvalue()) {
           code << "return ::" << type << '(';
+        } else if (member_statements) {
+          code << "::" << type << " result{";
         } else {
           code << "::" << type << " result(";
         }
@@ -1347,7 +1353,7 @@ public:
           first = false;
           code << "value.field(" << std::quoted(arg.wire_name) << ").as<" << arg.value_type << ">()";
         }
-        code << ");\n";
+        code << (member_statements ? "};\n" : ");\n");
         for (const auto& mapped : mapping.fields) {
           const auto member = "result.*(" + member_pointer(mapped) + ")";
           code << member << " = value.field(" << std::quoted(mapped.wire_name)
@@ -1458,9 +1464,6 @@ public:
            << "tracer_repl::Reconstructed<::" << type << "> result;\n"
            << "fill(result, value);\n"
            << "return result;\n}\n";
-    }
-    if (code.str().size() > 60000) {
-      throw std::runtime_error("mapping output exceeds 60 KiB; select --type explicitly");
     }
     generated.source = code.str();
     return generated;

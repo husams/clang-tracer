@@ -22,6 +22,7 @@
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
 #include <llvm/Support/TargetSelect.h>
 
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 
@@ -37,9 +38,16 @@ bool copy_snapshot(const ValueSnapshot &source, Snapshot &result, unsigned membe
     result.set_detail(source.detail);
   if (source.status != ValueSnapshot::Complete && source.status != ValueSnapshot::Partial)
     return true;
-  if (!source.descriptor || !source.root_type || source.descriptor_size > 4096 ||
+  // The schema text has no size limit of its own; the record that carries the snapshot
+  // does (max_snapshot_wire_bytes, checked in encode_snapshot). Each role names a field and
+  // each record type a message of the descriptor, so neither is more than its bytes.
+  constexpr std::size_t protobuf_length = std::numeric_limits<int>::max();
+  if (!source.descriptor || !source.root_type || source.descriptor_size > protobuf_length ||
       source.payload_size > max_snapshot_bytes || (!source.payload && source.payload_size) ||
-      source.container_role_count > 128 || source.record_type_count > 128 ||
+      (source.container_role_count && !source.container_roles) ||
+      source.container_role_count > source.descriptor_size ||
+      (source.record_type_count && !source.record_types) ||
+      source.record_type_count > source.descriptor_size ||
       (source.unavailable_count && !source.unavailable) ||
       (source.member_count && (!member_depth || !source.members ||
                                source.member_count > snapshot_member_request().load())))

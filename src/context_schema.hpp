@@ -323,6 +323,13 @@ struct SchemaLimits {
   std::size_t descriptor_bytes = 1024 * 1024;
   std::size_t files = 64, messages = 1024, fields = 8192, depth = 32;
   std::size_t name_bytes = 4096;
+  // Container roles the schema may list (the receiver of a retained payload refuses more).
+  std::size_t roles = 8192;
+  // The limits of a value snapshot, which is read while the call is live and bounded at run
+  // time by the byte and nesting options: no ceiling on the size of the schema, and the nesting
+  // of max_capture_depth levels (the depth of the writer's messages) as the one bound that
+  // something else forces.
+  static SchemaLimits value_snapshot();
 };
 
 struct SchemaResult {
@@ -451,7 +458,11 @@ CodecSourceResult render_payload_codec_source(clang::ASTContext &,
                                               SchemaRecursion = SchemaRecursion::reject,
                                               SchemaBorrowedViews = SchemaBorrowedViews::reject,
                                               SchemaMapKeys = SchemaMapKeys::scalar,
-                                              SchemaPolicies = SchemaPolicies::standard);
+                                              SchemaPolicies = SchemaPolicies::standard,
+                                              // The limits the payload is validated against; a
+                                              // value snapshot passes the ones its schema was
+                                              // built with.
+                                              SchemaLimits = {});
 // True for a value type of the standard library that a payload captures through an adapter
 // instead of through its members: std::chrono::duration and time_point, std::complex,
 // std::bitset, std::atomic, std::reference_wrapper, std::function, std::error_code,

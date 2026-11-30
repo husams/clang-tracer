@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
@@ -146,37 +147,85 @@ bool carries_unavailable(const tracer::ValueSnapshot &snapshot) noexcept {
          snapshot.status == tracer::ValueSnapshot::Partial;
 }
 
-// An upper bound of the bytes write_value_snapshot adds for a snapshot.
+// A snapshot structure that can be written, apart from its followed members. The descriptor, the
+// roles and the record types are schema text of the generated code, so no size limit applies to
+// them here (the event capacity bounds them); a damaged structure is refused. Every role names a
+// field of the descriptor and every record type a message of it, so neither is more than the
+// descriptor has bytes.
+bool well_formed(const tracer::ValueSnapshot &snapshot) noexcept {
+  return snapshot.payload_size <= tracer::snapshot_slice_request().load() &&
+         (snapshot.payload || snapshot.payload_size == 0) &&
+         (snapshot.descriptor || snapshot.descriptor_size == 0) &&
+         !(carries_unavailable(snapshot) && (!snapshot.descriptor || !snapshot.root_type)) &&
+         (snapshot.container_role_count == 0 ||
+          (snapshot.container_roles && snapshot.container_role_count <= snapshot.descriptor_size)) &&
+         (snapshot.record_type_count == 0 ||
+          (snapshot.record_types && snapshot.record_type_count <= snapshot.descriptor_size)) &&
+         !(carries_unavailable(snapshot) && snapshot.unavailable_count && !snapshot.unavailable);
+}
+
+bool members_allowed(const tracer::ValueSnapshot &snapshot, unsigned member_depth) noexcept {
+  return snapshot.member_count == 0 ||
+         (member_depth && snapshot.members &&
+          snapshot.member_count <= tracer::snapshot_member_request().load());
+}
+
+constexpr auto kMostBytes = std::numeric_limits<std::size_t>::max();
+
+// An upper bound of the bytes write_value_snapshot adds for a snapshot. The sum saturates, so a
+// damaged size can not wrap it into something small; a damaged snapshot has the largest bound.
 std::size_t snapshot_size_bound(const tracer::ValueSnapshot &snapshot, unsigned depth) noexcept {
+  if (!well_formed(snapshot))
+    return kMostBytes;
+  std::size_t bound = 0;
+  const auto add = [&bound](std::size_t amount) {
+    bound = amount > kMostBytes - bound ? kMostBytes : bound + amount;
+  };
   const auto length = [](const char *text) { return text ? std::strlen(text) : std::size_t{0}; };
-  std::size_t bound = 64 + length(snapshot.cpp_type) + length(snapshot.root_type) +
-                      length(snapshot.detail) + snapshot.descriptor_size + snapshot.payload_size;
-  for (std::size_t i = 0; i < snapshot.container_role_count; ++i)
-    bound += 8 + length(snapshot.container_roles[i]);
-  for (std::size_t i = 0; i < snapshot.record_type_count; ++i)
-    bound += 8 + length(snapshot.record_types[i]);
+  add(64);
+  add(length(snapshot.cpp_type));
+  add(length(snapshot.root_type));
+  add(length(snapshot.detail));
+  add(snapshot.descriptor_size);
+  add(snapshot.payload_size);
+  for (std::size_t i = 0; snapshot.container_roles && i < snapshot.container_role_count; ++i) {
+    add(8);
+    add(length(snapshot.container_roles[i]));
+  }
+  for (std::size_t i = 0; snapshot.record_types && i < snapshot.record_type_count; ++i) {
+    add(8);
+    add(length(snapshot.record_types[i]));
+  }
   for (std::size_t i = 0; carries_unavailable(snapshot) && i < snapshot.unavailable_count && snapshot.unavailable; ++i) {
     const auto &item = snapshot.unavailable[i];
-    bound += 32 + length(item.record_type) + length(item.name) + length(item.cpp_type) +
-             length(item.reason);
+    add(32);
+    add(length(item.record_type));
+    add(length(item.name));
+    add(length(item.cpp_type));
+    add(length(item.reason));
   }
-  if (depth)
-    for (std::size_t i = 0; i < snapshot.member_count && snapshot.members; ++i)
-      if (snapshot.members[i].snapshot)
-        bound += 16 + length(snapshot.members[i].name) +
-                 snapshot_size_bound(*snapshot.members[i].snapshot, depth - 1);
+  if (depth && members_allowed(snapshot, depth))
+    for (std::size_t i = 0; i < snapshot.member_count; ++i)
+      if (snapshot.members[i].snapshot) {
+        add(16);
+        add(length(snapshot.members[i].name));
+        add(snapshot_size_bound(*snapshot.members[i].snapshot, depth - 1));
+      }
   return bound;
+}
+
+// Whether `bound` and `extra` more bytes are more than `remaining`; no sum can wrap.
+bool exceeds(std::size_t bound, std::size_t extra, std::size_t remaining) noexcept {
+  return bound > remaining || extra > remaining - bound;
 }
 
 bool write_value_snapshot(BoundedProtoWriter &writer, std::uint32_t field,
                           const tracer::ValueSnapshot &snapshot,
                           unsigned member_depth) noexcept {
-  if (snapshot.descriptor_size > 4096 ||
-      snapshot.payload_size > tracer::snapshot_slice_request().load() ||
-      snapshot.container_role_count > 128 || snapshot.record_type_count > 128 ||
-      (carries_unavailable(snapshot) && snapshot.unavailable_count && !snapshot.unavailable) ||
-      (snapshot.member_count && (!member_depth || !snapshot.members ||
-                                 snapshot.member_count > tracer::snapshot_member_request().load())))
+  // Each role and each record type takes at least two bytes of the event.
+  if (!well_formed(snapshot) || !members_allowed(snapshot, member_depth) ||
+      snapshot.container_role_count > writer.remaining() / 2 ||
+      snapshot.record_type_count > writer.remaining() / 2)
     return false;
   const auto text = [](const char *value) {
     return value ? std::string_view(value) : std::string_view{};
@@ -189,16 +238,16 @@ bool write_value_snapshot(BoundedProtoWriter &writer, std::uint32_t field,
                          snapshot.payload_size)
       : std::string_view{};
   if (!writer.begin_message(field) || !writer.string(1, text(snapshot.cpp_type)) ||
-      !writer.string(2, text(snapshot.root_type)) || !writer.string(3, descriptor) ||
+      !writer.string(2, text(snapshot.root_type)) || !writer.label(3, descriptor) ||
       !writer.string(4, payload) ||
       !writer.u64(5, static_cast<std::uint32_t>(snapshot.status)) ||
       !writer.string(6, text(snapshot.detail)))
     return false;
   for (std::size_t i = 0; i < snapshot.container_role_count; ++i)
-    if (!writer.string(7, text(snapshot.container_roles[i])))
+    if (!writer.label(7, text(snapshot.container_roles[i])))
       return false;
   for (std::size_t i = 0; i < snapshot.record_type_count; ++i)
-    if (!writer.string(8, text(snapshot.record_types[i])))
+    if (!writer.label(8, text(snapshot.record_types[i])))
       return false;
   for (std::size_t i = 0; carries_unavailable(snapshot) && i < snapshot.unavailable_count; ++i) {
     const auto &item = snapshot.unavailable[i];
@@ -214,13 +263,15 @@ bool write_value_snapshot(BoundedProtoWriter &writer, std::uint32_t field,
     const auto &member = snapshot.members[i];
     if (!member.name || !member.snapshot)
       continue;
+    if (!well_formed(*member.snapshot))
+      return false;
     // A member that does not fit is replaced by a note saying so (or left out when
     // even the note does not fit); it must not fail the root.
-    if (snapshot_size_bound(*member.snapshot, member_depth - 1) + 16 > writer.remaining()) {
+    if (exceeds(snapshot_size_bound(*member.snapshot, member_depth - 1), 16, writer.remaining())) {
       tracer::ValueSnapshot cut{};
       cut.status = tracer::ValueSnapshot::LimitExceeded;
       cut.detail = "the followed member did not fit the event: raise --context-event-bytes of the server";
-      if (snapshot_size_bound(cut, 0) + 16 + std::strlen(member.name) > writer.remaining())
+      if (exceeds(snapshot_size_bound(cut, 0), 16 + std::strlen(member.name), writer.remaining()))
         continue;
       if (!writer.begin_message(9) || !writer.string(1, member.name) ||
           !write_value_snapshot(writer, 2, cut, 0) || !writer.end_message())
@@ -260,8 +311,26 @@ bool write_typed_trace_value(BoundedProtoWriter &writer, std::uint32_t field,
   case tracer::ValueType::Void:
     break;
   }
-  if (ok && value.snapshot)
-    ok = write_value_snapshot(writer, 5, *value.snapshot, tracer::snapshot_depth_request().load());
+  if (ok && value.snapshot) {
+    const auto member_depth = tracer::snapshot_depth_request().load();
+    // A root that does not fit what is left of the event is replaced by a note saying so, as a
+    // followed member is; the rest of the event is still wanted. Only the root itself counts here:
+    // its followed members are fitted one by one by write_value_snapshot. The type name stays when
+    // it fits. The event is lost when the structure is damaged or not even the note fits.
+    if (!well_formed(*value.snapshot)) {
+      ok = false;
+    } else if (exceeds(snapshot_size_bound(*value.snapshot, 0), 16, writer.remaining())) {
+      tracer::ValueSnapshot cut{};
+      cut.status = tracer::ValueSnapshot::LimitExceeded;
+      cut.cpp_type = value.snapshot->cpp_type;
+      cut.detail = "the value did not fit the event: raise --context-event-bytes of the server";
+      if (exceeds(snapshot_size_bound(cut, 0), 16, writer.remaining()))
+        cut.cpp_type = nullptr;
+      ok = write_value_snapshot(writer, 5, cut, 0);
+    } else {
+      ok = write_value_snapshot(writer, 5, *value.snapshot, member_depth);
+    }
+  }
   return ok && writer.end_message();
 }
 
@@ -277,6 +346,9 @@ std::size_t bounded_text_length(const char *text,
 bool write_trace_context(BoundedProtoWriter &writer,
                          const tracer::TraceContext &context,
                          bool print_arguments, bool print_result) noexcept {
+  // What follows is copied, not traversed: a snapshot lists the roles and record types of its
+  // schema, as many as its record has containers, and each takes a byte of the event at least.
+  writer.bound_remaining_visits_by_bytes();
   const auto argument_count = context.argument_count;
   for (std::uint32_t i = 0; print_arguments && i < argument_count; ++i) {
     if (!writer.begin_message(13) || !writer.u64(1, i))

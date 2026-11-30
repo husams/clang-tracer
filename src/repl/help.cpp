@@ -50,7 +50,7 @@ std::string limit_options_text() {
 const std::string limit_summary =
     "Pointer and reference members are followed automatically; --no-automatic-members follows none. "
     "Capture limits, each visible in the event when it cuts something: " + limit_options_text() +
-    "'unlimited' selects the largest value (for --follow-depth, --string-bytes and --snapshot-slice that is a fixed maximum the tracer imposes), 'off' selects 0 where 0 is allowed. "
+    "'unlimited' selects the largest value (for --follow-depth, --string-bytes, --snapshot-slice and --snapshot-depth that is a fixed maximum the tracer imposes), 'off' selects 0 where 0 is allowed. "
     "Prepare-time options shape the package; %probe inject accepts all of them and its value wins, but members that were not discovered at prepare time cannot be added. "
     "Each option is also read from the environment variable TRACER_PREPARE_<NAME> by the prepare tool; docs/native-repl.md lists them. ";
 
@@ -253,7 +253,7 @@ const CommandTopic commands[] = {
      "%probe prepare SELECTOR --include HEADER --output NEW_DIRECTORY\n"
      "  [--compdb PATH] [--translation-unit FILE] [--module ELF] [--metadata-only] [--no-automatic-members] [--cwd DIRECTORY] [EXTRA COMPILER ARGUMENTS]\n"
      "  [--follow-depth N] [--follow-members N] [--record-members N] [--nested-depth N]\n"
-     "  [--string-bytes N] [--vector-elements N] [--checked-reads N] [--snapshot-reserve N] [--snapshot-arena N] [--snapshot-slice N]\n"
+     "  [--string-bytes N] [--vector-elements N] [--checked-reads N] [--snapshot-reserve N] [--snapshot-arena N] [--snapshot-slice N] [--snapshot-depth N]\n"
      "  or %probe prepare SELECTOR --signature TYPE --module ELF --output NEW_DIRECTORY [--member] [--metadata-only] [--cwd DIRECTORY]"
      "\n  or %probe prepare SELECTOR [--module-index INDEX] [--module ELF] [--id ID] [--generated DIR] --output NEW_DIRECTORY"
      "\n  or add --include HEADER --compdb PATH [--translation-unit FILE] [EXTRA COMPILER ARGUMENTS] to a --signature or --module-index form to supply the type definitions of records passed by value",
@@ -268,7 +268,7 @@ const CommandTopic commands[] = {
     {"probe inject", "%probe inject SELECTOR [--callback FILE] [RESOLUTION OPTIONS] [DEPLOYMENT OPTIONS] [--cwd DIRECTORY]\n"
      "  [--allow-arg-overrides] [--allow-result-override] [--allow-replacement] [--allow-call-original] [--trace-exceptions] [--reclaimable] [--snapshot-return-pointee] [--backend auto|entry] [--caller SELECTOR]\n"
      "  [--follow-depth N] [--follow-members N] [--record-members N] [--nested-depth N]\n"
-     "  [--string-bytes N] [--vector-elements N] [--checked-reads N] [--snapshot-reserve N] [--snapshot-arena N] [--snapshot-slice N]",
+     "  [--string-bytes N] [--vector-elements N] [--checked-reads N] [--snapshot-reserve N] [--snapshot-arena N] [--snapshot-slice N] [--snapshot-depth N]",
      "Omit --callback to capture events with the built-in observer. For prepared implementation member snapshots, a callback file can define tracer_snapshot::encode(const Implementation&) noexcept to return a custom record by value. Snapshot returned record pointees only when the live layout matches and the pointee remains stable through POST; result() gives its address and result_as<T>() copies the record.",
      R"example(%probe inject "prepared_pointee::HfwManager::createItem(int)" --prepared prepared --snapshot-return-pointee)example"},
     {"probe remove", "%probe remove ID [--cwd DIRECTORY]", "Remove a probe from the selected session and restore the original code."},
