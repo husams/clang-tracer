@@ -46,11 +46,409 @@ std::string record_spelling(const clang::CXXRecordDecl *record) {
       .getCanonicalType().getAsString(policy);
 }
 
-std::string canonical(clang::QualType t) {
-  if (const auto *r = t.getCanonicalType()->getAsCXXRecordDecl()) {
-    return record_spelling(r);
+constexpr const char *kUnnamedRecord = "unnamed record type cannot be captured automatically";
+
+// A record with neither a name nor a typedef name for linkage.
+bool unnamed_tag(const clang::TagDecl *tag) {
+  return !tag->getIdentifier() && !tag->getTypedefNameForAnonDecl();
+}
+
+// Generated code has to spell the record's name. A record, or one of the records enclosing
+// it, that has neither an identifier nor a typedef name for linkage has no such spelling.
+bool unnamable_record(const clang::CXXRecordDecl *record) {
+  return !::tracer::snapshot_members::plain_named(record);
+}
+
+const clang::CXXRecordDecl *defined(const clang::CXXRecordDecl *record) {
+  return record && record->hasDefinition() ? record->getDefinition() : record;
+}
+
+// The first member, in declaration order, whose type is the unnamed record (through array
+// extents and qualifiers): the declaration that gives the record its only handle. A name,
+// not a bit-field and not a reference, so that `&Owner::member` is a pointer to member.
+const clang::FieldDecl *naming_member(const clang::CXXRecordDecl *record) {
+  const auto *owner = defined(llvm::dyn_cast<clang::CXXRecordDecl>(record->getDeclContext()));
+  if (!owner)
+    return nullptr;
+  auto &ast = record->getASTContext();
+  for (const auto *field : owner->fields()) {
+    if (!field->getIdentifier() || field->isBitField())
+      continue;
+    auto type = field->getType();
+    while (const auto *array = ast.getAsArrayType(type))
+      type = array->getElementType();
+    const auto *held = type->getAsCXXRecordDecl();
+    if (held && held->getCanonicalDecl() == record->getCanonicalDecl())
+      return field;
   }
-  return t.getCanonicalType().getAsString();
+  return nullptr;
+}
+
+// The record an anonymous struct or union member is, or null for any other member.
+const clang::CXXRecordDecl *anonymous_member(const clang::FieldDecl *field) {
+  if (!field->isAnonymousStructOrUnion())
+    return nullptr;
+  return defined(field->getType()->getAsCXXRecordDecl());
+}
+
+// A member whose type is an anonymous struct (a GNU extension): its members are members of
+// the record that holds it.
+const clang::CXXRecordDecl *anonymous_struct_member(const clang::FieldDecl *field) {
+  const auto *record = anonymous_member(field);
+  return record && !record->isUnion() ? record : nullptr;
+}
+
+// Which anonymous struct (or union) of its owner the record is, counting from 0 in
+// declaration order: the number of `__anonymous_struct_N` and `__anonymous_union_N`.
+unsigned anonymous_index(const clang::CXXRecordDecl *record) {
+  const auto *owner = defined(llvm::dyn_cast<clang::CXXRecordDecl>(record->getDeclContext()));
+  unsigned index = 0;
+  if (owner)
+    for (const auto *field : owner->fields())
+      if (const auto *held = anonymous_member(field); held && held->isUnion() == record->isUnion()) {
+        if (held->getCanonicalDecl() == record->getCanonicalDecl())
+          return index;
+        ++index;
+      }
+  return index;
+}
+
+// Whether a union is declared in a record that is a struct or class without a plain name: a
+// union that no earlier version could capture, so its name has no location to keep.
+bool routed_union(const clang::CXXRecordDecl *record) {
+  for (const auto *context = record->getDeclContext();
+       context && llvm::isa<clang::RecordDecl>(context); context = context->getParent())
+    if (const auto *tag = llvm::cast<clang::RecordDecl>(context);
+        !tag->isUnion() && unnamed_tag(tag))
+      return true;
+  return false;
+}
+
+bool in_unnameable_specialization(const clang::CXXRecordDecl *record);
+
+// Whether the record is spelled by the structured name. An unnamed union that sits in no
+// unnamed struct keeps the spelling it always had, and so does everything it is part of.
+bool needs_structured(const clang::CXXRecordDecl *record) {
+  // A closure type keeps the text Clang gives it, `(lambda at file:line)`, as it always had.
+  return (unnamable_record(record) && !record->isLambda() &&
+          !(record->isUnion() && !routed_union(record))) ||
+         in_unnameable_specialization(record);
+}
+
+bool mentions_unnamable(clang::QualType type);
+
+// Whether a class template specialization has a template argument that names a record with no
+// plain name, or an enumeration declared in one: a type argument, the type of a value
+// argument, or the entity a declaration argument refers to.
+bool mentions_unnamable_arguments(const clang::ClassTemplateSpecializationDecl *special) {
+  const auto mentions = [](const auto &self, const clang::TemplateArgument &argument) -> bool {
+    switch (argument.getKind()) {
+    case clang::TemplateArgument::Type:
+      return mentions_unnamable(argument.getAsType());
+    case clang::TemplateArgument::Integral:
+      return mentions_unnamable(argument.getIntegralType());
+    case clang::TemplateArgument::NullPtr:
+      return mentions_unnamable(argument.getNullPtrType());
+    case clang::TemplateArgument::Declaration: {
+      if (mentions_unnamable(argument.getParamTypeForDecl()))
+        return true;
+      const auto *scope = llvm::dyn_cast<clang::CXXRecordDecl>(
+          argument.getAsDecl()->getDeclContext());
+      return scope && needs_structured(scope);
+    }
+#if LLVM_VERSION_MAJOR >= 18
+    case clang::TemplateArgument::StructuralValue:
+      return mentions_unnamable(argument.getStructuralValueType());
+#endif
+    case clang::TemplateArgument::Pack:
+      for (const auto &element : argument.pack_elements())
+        if (self(self, element))
+          return true;
+      return false;
+    default:
+      return false;
+    }
+  };
+  for (const auto &argument : special->getTemplateArgs().asArray())
+    if (mentions(mentions, argument))
+      return true;
+  return false;
+}
+
+// Whether the record is, or is declared inside, a class template specialization whose
+// arguments mention a record or enumeration with no plain name. Such a record has a plain
+// name for Clang, but the code that names it has to name the specialization first.
+bool in_unnameable_specialization(const clang::CXXRecordDecl *record) {
+  for (const clang::DeclContext *context = record;
+       context && llvm::isa<clang::RecordDecl>(context); context = context->getParent())
+    if (const auto *special = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(context);
+        special && mentions_unnamable_arguments(special))
+      return true;
+  return false;
+}
+
+// Whether the spelling of a type, or of a type it is built from, needs the structured name:
+// Clang's own spelling of a record with no plain name carries a file and line, and for an
+// enumeration declared in one it leaves the unnamed scope out, so `S::E` would be two types.
+bool mentions_unnamable(clang::QualType type) {
+  type = type.getCanonicalType();
+  while (!type.isNull()) {
+    if (type->isPointerType() || type->isReferenceType())
+      type = type->getPointeeType().getCanonicalType();
+    else if (const auto *array = type->getAsArrayTypeUnsafe())
+      type = array->getElementType().getCanonicalType();
+    else
+      break;
+  }
+  if (type.isNull())
+    return false;
+  // `needs_structured` looks at the arguments of the record and of the records around it, once.
+  if (const auto *record = type->getAsCXXRecordDecl())
+    return needs_structured(record);
+  if (const auto *enumeration = type->getAs<clang::EnumType>())
+    if (const auto *scope =
+            llvm::dyn_cast<clang::CXXRecordDecl>(enumeration->getDecl()->getDeclContext()))
+      return needs_structured(scope);
+  return false;
+}
+
+std::string type_spelling(clang::QualType type);
+
+// `std::pair<In, int>`: the template and each argument, spelled so that two types that
+// differ in an unnamed scope differ in the text and no location is in it.
+std::string template_spelling(const clang::ClassTemplateSpecializationDecl *special) {
+  clang::PrintingPolicy policy(special->getASTContext().getLangOpts());
+  policy.SuppressTagKeyword = true;
+  policy.AnonymousTagLocations = false;
+  std::string result = special->getSpecializedTemplate()->getQualifiedNameAsString() + "<";
+  const auto spell = [&](const auto &self, const clang::TemplateArgument &argument,
+                         bool &first) -> void {
+    if (argument.getKind() == clang::TemplateArgument::Pack) {
+      for (const auto &element : argument.pack_elements())
+        self(self, element, first);
+      return;
+    }
+    result += first ? "" : ", ";
+    first = false;
+    if (argument.getKind() == clang::TemplateArgument::Type) {
+      result += type_spelling(argument.getAsType());
+    } else if (argument.getKind() == clang::TemplateArgument::Integral) {
+      llvm::SmallString<32> digits;
+      argument.getAsIntegral().toString(digits);
+      result += digits.str().str();
+    } else {
+      llvm::raw_string_ostream out(result);
+      argument.print(policy, out, true);
+    }
+  };
+  bool first = true;
+  for (const auto &argument : special->getTemplateArgs().asArray())
+    spell(spell, argument, first);
+  return result + ">";
+}
+
+// The name a reader sees for a record, as the schema and the errors spell it. Where a plain
+// name exists it is that name. An unnamed record is `<owner>::(unnamed struct <member>)`,
+// named by the member that declares it, and an anonymous struct is `<owner>::(anonymous
+// struct #N)`: Clang's own spelling carries the file and line of the declaration, which
+// differ between a header and a prepared adapter and say nothing to a reader. A template
+// specialization whose arguments name such a record is spelled argument by argument.
+std::string display_spelling(const clang::CXXRecordDecl *record) {
+  if (!needs_structured(record))
+    return record_spelling(record);
+  if (const auto *special = llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(record);
+      special && mentions_unnamable_arguments(special))
+    return template_spelling(special);
+  std::string scope;
+  if (const auto *context = record->getDeclContext(); llvm::isa<clang::CXXRecordDecl>(context))
+    scope = display_spelling(llvm::cast<clang::CXXRecordDecl>(context)) + "::";
+  else if (const auto *owner = llvm::dyn_cast<clang::NamedDecl>(context))
+    scope = owner->getQualifiedNameAsString() + "::";
+  if (!unnamed_tag(record))
+    return scope + (record->getIdentifier() ? record->getName().str()
+                                            : record->getTypedefNameForAnonDecl()->getName().str());
+  const auto kind = record->getKindName().str();
+  if (record->isAnonymousStructOrUnion())
+    return scope + "(anonymous " + kind + " #" + std::to_string(anonymous_index(record)) + ")";
+  const auto *member = naming_member(record);
+  return scope + "(unnamed " + kind + (member ? " " + member->getName().str() : "") + ")";
+}
+
+// The spelling of an enumeration declared in a record with no plain name: the scope Clang
+// drops from its own spelling, then the name; an unnamed one by its first enumerator.
+std::string enumeration_spelling(const clang::EnumDecl *enumeration) {
+  std::string scope;
+  if (const auto *record = llvm::dyn_cast<clang::CXXRecordDecl>(enumeration->getDeclContext()))
+    scope = display_spelling(record) + "::";
+  if (enumeration->getIdentifier())
+    return scope + enumeration->getName().str();
+  if (const auto *alias = enumeration->getTypedefNameForAnonDecl())
+    return scope + alias->getName().str();
+  const auto first = enumeration->enumerators().begin();
+  return scope + "(unnamed enum" +
+         (first != enumeration->enumerators().end() ? " " + first->getName().str() : "") + ")";
+}
+
+// What a type that mentions no record with no plain name has always been called: a record by
+// its spelling, any other type as Clang prints its canonical form. A type that is neither an
+// enumeration nor a record carries no file and line where it has an unnamed type in it that
+// is not a member scope (a function or member pointer type).
+std::string plain_spelling(clang::QualType type) {
+  type = type.getCanonicalType();
+  // Called for a type that mentions no record without a plain name: nothing to look for again.
+  if (const auto *record = type->getAsCXXRecordDecl())
+    return record_spelling(record);
+  if (type->isEnumeralType())
+    return type.getAsString();
+  clang::PrintingPolicy policy{clang::LangOptions()};
+  policy.AnonymousTagLocations = false;
+  return type.getAsString(policy);
+}
+
+// A type that mentions a record with no plain name, spelled without any file and line, by the
+// rules of a declarator: `T *const`, `T (*)[2]`, `T &`. Whatever part of it mentions no such
+// record is spelled by `plain_spelling`, as it always was.
+std::string declarator_spelling(clang::QualType type, const std::string &declarator) {
+  type = type.getCanonicalType();
+  const auto join = [&](const std::string &base) {
+    return declarator.empty() ? base : base + " " + declarator;
+  };
+  if (!mentions_unnamable(type))
+    return join(plain_spelling(type));
+  const auto qualifiers = [](clang::QualType t) {
+    return std::string(t.isConstQualified() ? "const" : "") +
+           (t.isConstQualified() && t.isVolatileQualified() ? " " : "") +
+           (t.isVolatileQualified() ? "volatile" : "");
+  };
+  if (type->isPointerType())
+    return declarator_spelling(type->getPointeeType(),
+                               "*" + qualifiers(type) + declarator);
+  if (type->isReferenceType())
+    return declarator_spelling(type->getPointeeType(),
+                               (type->isRValueReferenceType() ? "&&" : "&") + declarator);
+  if (const auto *array = llvm::dyn_cast<clang::ConstantArrayType>(type.getTypePtr()))
+    return declarator_spelling(
+        array->getElementType(),
+        (!declarator.empty() && (declarator[0] == '*' || declarator[0] == '&')
+             ? "(" + declarator + ")"
+             : declarator) +
+            "[" + std::to_string(array->getSize().getLimitedValue()) + "]");
+  const auto prefix = qualifiers(type) + (qualifiers(type).empty() ? "" : " ");
+  type = type.getUnqualifiedType();
+  if (const auto *record = type->getAsCXXRecordDecl())
+    return join(prefix + display_spelling(record));
+  if (const auto *enumeration = type->getAs<clang::EnumType>())
+    return join(prefix + enumeration_spelling(enumeration->getDecl()));
+  return join(prefix + plain_spelling(type));
+}
+
+std::string type_spelling(clang::QualType type) { return declarator_spelling(type, ""); }
+
+// How generated code reaches the type of a record that has no plain qualified name, or is
+// declared inside one that has none. Both the schema and the code generator follow it, so
+// that the schema never accepts a record the codec cannot name.
+struct RecordRoute {
+  bool ok = false;
+  // The unnamed record the name starts from; null where the record has a plain name.
+  const clang::CXXRecordDecl *origin = nullptr;
+  // The records named `origin::A::B`, from `A` down to the record.
+  std::vector<const clang::CXXRecordDecl *> path;
+  // `origin` is the type of this member of `host`, which is not itself an anonymous struct.
+  const clang::FieldDecl *member = nullptr;
+  const clang::CXXRecordDecl *host = nullptr;
+  // `origin` is an anonymous struct: its owner encodes it in place and it has no codec.
+  bool in_place = false;
+};
+
+RecordRoute record_route(const clang::CXXRecordDecl *record) {
+  RecordRoute route;
+  record = defined(record);
+  // A class template specialization is spelled by the code that names it, argument by
+  // argument, and an argument that is a record or enumeration with no plain name has no
+  // spelling there.
+  if (in_unnameable_specialization(record))
+    return route;
+  if (!unnamable_record(record)) {
+    route.ok = true;
+    return route;
+  }
+  // A union is captured as bytes; it has no codec to name.
+  if (record->isUnion())
+    return route;
+  const clang::CXXRecordDecl *origin = record;
+  while (origin && !unnamed_tag(origin)) {
+    const auto access = origin->getIdentifier()
+                            ? origin->getAccess()
+                            : origin->getTypedefNameForAnonDecl()->getAccess();
+    if (access != clang::AS_public || llvm::isa<clang::ClassTemplateSpecializationDecl>(origin) ||
+        origin->getDescribedClassTemplate())
+      return route;
+    route.path.insert(route.path.begin(), origin);
+    origin = llvm::dyn_cast<clang::CXXRecordDecl>(origin->getDeclContext());
+  }
+  if (!origin)
+    return route;
+  origin = defined(origin);
+  route.origin = origin;
+  const auto *host = llvm::dyn_cast<clang::CXXRecordDecl>(origin->getDeclContext());
+  if (origin->isAnonymousStructOrUnion()) {
+    // A record declared inside an anonymous struct has no name to spell, and the codec walks
+    // the members of an anonymous struct but not its bases.
+    if (!route.path.empty() || origin->isUnion() || origin->getNumBases() != 0)
+      return route;
+    route.in_place = true;
+  } else {
+    route.member = naming_member(origin);
+    if (!route.member)
+      return route;
+  }
+  // The members of an anonymous struct are members of the record around it.
+  while (host && host->isAnonymousStructOrUnion())
+    host = llvm::dyn_cast<clang::CXXRecordDecl>(host->getDeclContext());
+  host = defined(host);
+  if (!host || host->isUnion())
+    return route;
+  const auto outer = record_route(host);
+  if (!outer.ok || outer.in_place)
+    return route;
+  route.host = host;
+  route.ok = true;
+  return route;
+}
+
+// Whether generated code can name an enumeration declared in a record with no plain name
+// (as the type of a bit-field): through the alias of the record around it, when the
+// enumeration is public there.
+bool enumeration_nameable(const clang::EnumDecl *enumeration) {
+  const auto *scope = llvm::dyn_cast<clang::CXXRecordDecl>(enumeration->getDeclContext());
+  if (!scope || !(unnamable_record(scope) || in_unnameable_specialization(scope)))
+    return true;
+  const auto route = record_route(scope);
+  const auto access = enumeration->getIdentifier()
+                          ? enumeration->getAccess()
+                          : enumeration->getTypedefNameForAnonDecl()
+                                ? enumeration->getTypedefNameForAnonDecl()->getAccess()
+                                : clang::AS_none;
+  return route.ok && !route.in_place && access == clang::AS_public;
+}
+
+std::string canonical(clang::QualType t) {
+  t = t.getCanonicalType();
+  if (mentions_unnamable(t))
+    return type_spelling(t);
+  return plain_spelling(t);
+}
+
+// A bit-field of an enumeration that generated code cannot name: it is declared in a record
+// with no plain name and no alias of that record reaches it. The schema and the codec both
+// leave the member out for this reason.
+constexpr const char *kUnnameableBitFieldEnum =
+    "bit-field of an enumeration that generated code cannot name cannot be captured: ";
+
+bool bit_field_enumeration_nameable(clang::QualType type) {
+  const auto *tag = type.getCanonicalType()->getAsTagDecl();
+  const auto *enumeration = llvm::dyn_cast_or_null<clang::EnumDecl>(tag);
+  return !enumeration || enumeration_nameable(enumeration);
 }
 
 // A bit-field of an enumeration that has neither a name nor a typedef name: no source can
@@ -120,6 +518,24 @@ std::string canonical_with_template_arguments(clang::QualType type) {
   return canonical(type);
 }
 
+// The type of a value that is captured is spelled by the generated code, so it needs a
+// spelling: no unnamed record is its own type, or is named by it (a template argument).
+// Only the members of a record are reached through the member that declares an unnamed type.
+bool unspellable_payload(clang::QualType payload) {
+  if (payload.isNull())
+    return false;
+  const auto type = payload.getNonReferenceType().getCanonicalType();
+  if (const auto *record = type->getAsCXXRecordDecl();
+      record && (unnamable_record(record) || in_unnameable_specialization(record)))
+    return true;
+  const auto text = type.getAsString();
+  for (const char *unnamed :
+       {"(unnamed struct", "(unnamed class", "(anonymous struct", "(anonymous class"})
+    if (text.find(unnamed) != std::string::npos)
+      return true;
+  return false;
+}
+
 std::string without_std_inline_namespace(std::string s) {
   for (const std::string prefix : {"std::__1::", "std::__cxx11::"}) {
     std::size_t p = 0;
@@ -180,20 +596,6 @@ clang::QualType arg(const clang::ClassTemplateSpecializationDecl *s,
                      clang::TemplateArgument::Type
              ? s->getTemplateArgs()[i].getAsType()
              : clang::QualType{};
-}
-
-// Generated code has to spell the record's name.  A record, or one of the
-// records enclosing it, that has neither an identifier nor a typedef name for
-// linkage has no such spelling.
-bool unnamable_record(const clang::CXXRecordDecl *record) {
-  for (const clang::DeclContext *context = record;
-       context && llvm::isa<clang::RecordDecl>(context);
-       context = context->getParent()) {
-    const auto *tag = llvm::cast<clang::RecordDecl>(context);
-    if (!tag->getIdentifier() && !tag->getTypedefNameForAnonDecl())
-      return true;
-  }
-  return false;
 }
 
 bool owning_snapshot_pointer(const std::string &name) {
@@ -262,10 +664,15 @@ bool wide_string_field(const SchemaField &field) {
 // it differs between a header and a prepared adapter.
 std::string union_spelling(const clang::CXXRecordDecl *record) {
   if (record->getIdentifier() || record->getTypedefNameForAnonDecl())
-    return record_spelling(record);
+    return display_spelling(record);
   std::string scope;
-  if (const auto *owner = llvm::dyn_cast<clang::NamedDecl>(record->getDeclContext()))
-    scope = owner->getQualifiedNameAsString() + "::";
+  // The name keeps the text it has always had, except in an unnamed struct (or a union in
+  // one), which is captured since the member that declares it reaches it.
+  if (const auto *owner = llvm::dyn_cast<clang::CXXRecordDecl>(record->getDeclContext());
+      owner && needs_structured(owner))
+    scope = display_spelling(owner) + "::";
+  else if (const auto *named = llvm::dyn_cast<clang::NamedDecl>(record->getDeclContext()))
+    scope = named->getQualifiedNameAsString() + "::";
   return scope + (record->isAnonymousStructOrUnion() ? "(anonymous " : "(unnamed ") +
          record->getKindName().str() + ")";
 }
@@ -314,10 +721,11 @@ std::string member_pointer_spelling(clang::ASTContext &ast, clang::QualType type
   const auto *pointer = type->castAs<clang::MemberPointerType>();
   clang::PrintingPolicy policy(ast.getLangOpts());
   policy.SuppressTagKeyword = true;
+  policy.AnonymousTagLocations = false;
   std::string result;
   llvm::raw_string_ostream out(result);
   pointer->getPointeeType().getCanonicalType().print(
-      out, policy, record_spelling(pointer->getMostRecentCXXRecordDecl()) + "::*");
+      out, policy, display_spelling(pointer->getMostRecentCXXRecordDecl()) + "::*");
   return result;
 }
 
@@ -533,6 +941,8 @@ StandardValue standard_value_of(clang::QualType type) {
   value.record = record;
   clang::PrintingPolicy policy(ast.getLangOpts());
   policy.SuppressTagKeyword = true;
+  // A name that is an error text has no file and line in it; the check below still finds it.
+  policy.AnonymousTagLocations = false;
   const auto unqualified = type.getCanonicalType().getUnqualifiedType();
   value.spelling = "::" + unqualified.getAsString(policy);
   value.name = special ? unqualified.getAsString(policy)
@@ -549,6 +959,11 @@ StandardValue standard_value_of(clang::QualType type) {
       value.error = "generated code cannot name " + value.name;
       return value;
     }
+  // Clang leaves the unnamed scope of an enumeration out of the spelling.
+  if (mentions_unnamable(type)) {
+    value.error = "generated code cannot name " + value.name;
+    return value;
+  }
   switch (kind) {
   case Kind::duration: {
     const auto rep = arg(special, 0);
@@ -734,6 +1149,28 @@ std::string standard_value_codec(const StandardValue &value, const std::string &
          "& v, [[maybe_unused]] EncodeBudget& b) noexcept {\n  " + body + "\n }\n};\n";
 }
 
+// Whether members of the base are captured. Where members of the receiver are selected, a
+// base from which none is selected is not read at all, so nothing needs to name it.
+bool base_selected(const SnapshotFieldSelection *selection, const clang::CXXRecordDecl *root,
+                   const clang::CXXRecordDecl *base) {
+  if (!selection || !selection->record || !root ||
+      root->getCanonicalDecl() != selection->record->getCanonicalDecl())
+    return true;
+  base = defined(base);
+  if (!base)
+    return true;
+  for (const auto *field : base->fields())
+    if (selection->includes(root, *field))
+      return true;
+  for (const auto &inner : base->bases()) {
+    if (state_marker(inner.getType()))
+      continue;
+    if (base_selected(selection, root, inner.getType()->getAsCXXRecordDecl()))
+      return true;
+  }
+  return false;
+}
+
 struct Builder {
   clang::ASTContext &ast;
   SchemaLimits limits;
@@ -797,6 +1234,8 @@ struct Builder {
         return "unsupported snapshot bit-field width: " + name;
       if (unnamed_enumeration(field.getType()))
         return "bit-field of an unnamed enumeration cannot be captured: " + name;
+      if (!bit_field_enumeration_nameable(field.getType()))
+        return kUnnameableBitFieldEnum + name;
     }
     return capture.reject ? capture.reject(field.getType()) : std::string{};
   }
@@ -813,7 +1252,7 @@ struct Builder {
                   : record->isUnion() ? "(anonymous union)"
                                       : "(anonymous struct)";
     }
-    item.owner = qualifier.empty() ? record_spelling(&owner) : qualifier;
+    item.owner = qualifier.empty() ? display_spelling(&owner) : qualifier;
     item.cpp_type = canonical(field.getType());
     item.number = number;
     item.reason = reason;
@@ -858,13 +1297,12 @@ struct Builder {
 
   // Names a captured member, leaving the prior ones as they were; false after an error.
   // A member of a base that the record holds more than once is named by its path.
-  bool append_field(const clang::CXXRecordDecl *r, const std::string &qualifier,
+  bool append_field(const std::string &owner, const std::string &qualifier,
                     SchemaMessage &out, SchemaField sf,
                     std::unordered_map<std::string, std::pair<std::size_t, std::string>> &owners) {
     if (!qualifier.empty())
       sf.name = qualifier + "::" + sf.name;
     if (snapshot && qualifier.empty()) {
-      const auto owner = record_spelling(r);
       const auto [it, inserted] = owners.try_emplace(sf.name, out.fields.size(), owner);
       if (!inserted) {
         auto &first = out.fields[it->second.first];
@@ -933,6 +1371,10 @@ struct Builder {
                  !(base.getAccessSpecifier() == clang::AS_none && r->isStruct()))
           deferred = "non-public state base is unsupported by automatic codec generation";
       }
+      // The codec names each base it casts to: one that no name reaches is refused here too.
+      if (snapshot && (plan() || all_or_nothing()) && deferred.empty() && br &&
+          br->hasDefinition() && base_selected(selection, root, br) && !record_route(br).ok)
+        deferred = kUnnamedRecord;
       if (br && br->hasDefinition()) {
         br = br->getDefinition();
         if (walk.take(base, br)) {
@@ -943,7 +1385,9 @@ struct Builder {
       }
     }
     const auto qualifier = walk.qualifier();
-    unsigned anonymous_unions = 0;
+    // What names the record where two members share a name; spelled once, not for each member.
+    const auto owner_name = snapshot && qualifier.empty() ? display_spelling(r) : std::string{};
+    unsigned anonymous_unions = 0, anonymous_structs = 0;
     for (const auto *f : r->fields()) {
       if (selection && !selection->includes(root, *f))
         continue;
@@ -958,8 +1402,14 @@ struct Builder {
       const auto number = id++;
       auto field_name = f->getNameAsString();
       // The members of an anonymous union are not fields of the record: the union is.
-      if (field_name.empty() && f->isAnonymousStructOrUnion() && f->getType()->isUnionType())
-        field_name = "__anonymous_union_" + std::to_string(anonymous_unions++);
+      if (field_name.empty() && f->isAnonymousStructOrUnion()) {
+        // A snapshot encodes an anonymous struct as a message of its own, whose members are
+        // those of the record around it.
+        if (f->getType()->isUnionType())
+          field_name = "__anonymous_union_" + std::to_string(anonymous_unions++);
+        else if (snapshot)
+          field_name = "__anonymous_struct_" + std::to_string(anonymous_structs++);
+      }
       auto reason = capture ? omission(*capture, *r, *f) : std::string{};
       SchemaField sf;
       if (reason.empty()) {
@@ -980,7 +1430,7 @@ struct Builder {
       }
       if (capture)
         capture->described.insert(f);
-      if (!append_field(r, qualifier, out, std::move(sf), owners))
+      if (!append_field(owner_name, qualifier, out, std::move(sf), owners))
         return;
     }
   }
@@ -1310,8 +1760,9 @@ struct Builder {
             out.enum_wide = true;
           out.enum_values.emplace_back(v->getNameAsString(), value);
         }
-        // The name a reader sees; a narrow enumeration's only keys its protobuf enum.
-        if (out.enum_wide) {
+        // The name a reader sees; a narrow enumeration's only keys its protobuf enum. One
+        // declared in a record with no plain name keeps the structured name of its scope.
+        if (out.enum_wide && !mentions_unnamable(t)) {
           const auto *alias = e->getIdentifier() ? nullptr : e->getTypedefNameForAnonDecl();
           out.enum_name = alias ? alias->getQualifiedNameAsString()
                                 : e->getQualifiedNameAsString();
@@ -1704,7 +2155,7 @@ struct Builder {
   std::shared_ptr<const SchemaMessage> message(const clang::CXXRecordDecl *r,
                                                unsigned depth) {
     auto result = std::make_shared<SchemaMessage>();
-    result->cpp_type = record_spelling(r);
+    result->cpp_type = display_spelling(r);
     result->full_name = result->cpp_type;
     if (auto i = cache.find(r); i != cache.end()) {
       return i->second;
@@ -1725,8 +2176,12 @@ struct Builder {
     if (plan() || all_or_nothing()) {
       // What the codec generator would reject for this record; reported only
       // when the walk finds nothing wrong first.
-      if (r->getDeclName().isEmpty() && !r->getTypedefNameForAnonDecl())
-        deferred = "unnamed record type cannot be captured automatically";
+      // A snapshot reaches an unnamed record through the member that declares it, where
+      // generated code can; the record must be one the code generator can name.
+      // A standard record is judged by its own reason when it is unsupported anyway.
+      if (snapshot ? !r->isInStdNamespace() && !record_route(r).ok
+                   : r->getDeclName().isEmpty() && !r->getTypedefNameForAnonDecl())
+        deferred = kUnnamedRecord;
       else if (plan() && r->getDescribedClassTemplate())
         deferred = "anonymous or primary-template state class cannot receive an "
                    "automatic codec";
@@ -2218,6 +2673,17 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
       gather_record(r->getDefinition());
     }
   };
+  // The members of an anonymous struct are gathered with those of the record that holds it.
+  const auto gather_anonymous = [&](const auto &self, const clang::CXXRecordDecl *anonymous) -> void {
+    for (const auto *f : anonymous->fields()) {
+      if (!selection.includes(anonymous, *f) || (selection.plan && selection.plan->reason(*f)))
+        continue;
+      if (const auto *inner = anonymous_struct_member(f))
+        self(self, inner);
+      else
+        gather_type(f->getType());
+    }
+  };
   gather_record = [&](const clang::CXXRecordDecl *r) {
     if (!r || !r->hasDefinition() || done.count(r)) {
       return;
@@ -2235,10 +2701,19 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
         result.error = "recursive codec type is unsupported";
       return;
     }
-    if (unnamable_record(r) || r->getDescribedClassTemplate()) {
+    if (r->getDescribedClassTemplate() || (!snapshot && unnamable_record(r))) {
       result.error = "anonymous or primary-template state class cannot receive "
                      "an automatic codec";
       return;
+    }
+    // A snapshot names an unnamed record by a member that declares it (see RecordRoute); an
+    // anonymous struct has no codec of its own and is gathered by its owner.
+    if (snapshot) {
+      const auto route = record_route(r);
+      if (!route.ok || route.in_place) {
+        result.error = kUnnamedRecord;
+        return;
+      }
     }
     active.insert(r);
     for (const auto &base : r->bases()) {
@@ -2261,9 +2736,16 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
         gather_record(br->getDefinition());
     }
     const auto gather_members = [&](const auto &self, const clang::CXXRecordDecl *owner) -> void {
-      for (const auto *f : owner->fields())
-        if (selection.includes(r, *f) && !(selection.plan && selection.plan->reason(*f)))
-          gather_type(f->getType());
+      for (const auto *f : owner->fields()) {
+        if (!selection.includes(r, *f) || (selection.plan && selection.plan->reason(*f)))
+          continue;
+        if (snapshot)
+          if (const auto *anonymous = anonymous_struct_member(f)) {
+            gather_anonymous(gather_anonymous, anonymous);
+            continue;
+          }
+        gather_type(f->getType());
+      }
       if (snapshot && selection.record)
         for (const auto &base : owner->bases()) {
           const auto *record = base.getType()->getAsCXXRecordDecl();
@@ -2315,22 +2797,54 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
     }
     return found->second;
   };
-  const auto record_name = [&](const clang::CXXRecordDecl *record) {
+  // A record with no plain name is named through an alias: the type of a member that
+  // declares it, which a pointer to that member gives without any access check, as it does
+  // for the private members the Grant instantiations name. A record declared inside such a
+  // record is named through its alias: `Alias::Inner`.
+  std::function<std::string(const clang::CXXRecordDecl *)> record_name;
+  const auto member_alias = [&](const clang::CXXRecordDecl *origin, const RecordRoute &route) {
+    const auto [found, inserted] = aliases.emplace(origin->getCanonicalDecl(), std::string{});
+    if (!inserted)
+      return found->second;
+    const auto number = std::to_string(aliases.size() - 1);
+    const auto key = origin->getCanonicalDecl();
+    // The record that holds the member is named first: its alias is written before this one.
+    const auto host = record_name(route.host);
+    source << "namespace snapshot_access {\n"
+           << "struct MemberTag" << number << " { friend constexpr auto member(MemberTag" << number
+           << "); };\n"
+           << "template struct Grant<MemberTag" << number << ", &" << host
+           << "::" << route.member->getNameAsString() << ">;\n"
+           << "using MemberType" << number << " = MemberRecord<decltype(member(MemberTag" << number
+           << "{}))>::type;\n}\n";
+    return aliases[key] = "::tracer::context_engine::snapshot_access::MemberType" + number;
+  };
+  record_name = [&](const clang::CXXRecordDecl *record) -> std::string {
+    if (snapshot && (unnamable_record(record) || in_unnameable_specialization(record))) {
+      const auto route = record_route(record);
+      if (!route.ok || route.in_place) {
+        // A base that no member names is not gathered when members are selected.
+        if (result.error.empty())
+          result.error = kUnnamedRecord;
+        return "::tracer::context_engine::snapshot_access::Unnamed";
+      }
+      auto name = member_alias(route.origin, route);
+      for (const auto *step : route.path)
+        name += "::" + (step->getIdentifier() ? step->getName().str()
+                                              : step->getTypedefNameForAnonDecl()->getName().str());
+      return name;
+    }
     return spell(record, record_spelling(record));
   };
-  for (const auto &value : standard_values)
-    source << standard_value_codec(value, spell(value.record, value.spelling.substr(2)));
-  for (const auto *record : unions) {
-    const auto type_name = record_name(record);
-    source << "template <> struct UnionAlternatives<" << type_name << "> {\n"
-           << " static constexpr const char *text = "
-           << string_literal(union_alternatives(record)) << ";\n};\n";
-  }
-  std::size_t next_tag = 0;
   if (snapshot) {
+    // Before any alias or codec: the aliases of unnamed records are obtained through Grant.
     source << "namespace snapshot_access {\n"
               "template<class Tag, auto Member> struct Grant {\n"
               "  friend constexpr auto member(Tag) { return Member; }\n"
+              "};\n"
+              "template<class M> struct MemberRecord;\n"
+              "template<class C, class T> struct MemberRecord<T C::*> {\n"
+              "  using type = std::remove_cv_t<std::remove_all_extents_t<T>>;\n"
               "};\n"
               "template<class T> T bit_field(const void* object, unsigned offset, unsigned width) {\n"
               "  const auto* bytes = static_cast<const unsigned char*>(object);\n"
@@ -2353,6 +2867,15 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
               "  return reinterpret_cast<const T*>(static_cast<std::uintptr_t>(reference_address(object, offset)));\n"
               "}\n}\n";
   }
+  for (const auto &value : standard_values)
+    source << standard_value_codec(value, spell(value.record, value.spelling.substr(2)));
+  for (const auto *record : unions) {
+    const auto type_name = record_name(record);
+    source << "template <> struct UnionAlternatives<" << type_name << "> {\n"
+           << " static constexpr const char *text = "
+           << string_literal(union_alternatives(record)) << ";\n};\n";
+  }
+  std::size_t next_tag = 0;
   // Every codec is declared before any is defined: the codec of a record that
   // contains itself, or of records that contain each other, calls a codec whose
   // definition comes later, and a template that names it must find the
@@ -2369,35 +2892,82 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
     const auto type_name = record_name(record);
     std::ostringstream fields;
     SubobjectWalk walk(record);
+    std::size_t next_counter = 0;
+    // `r` is the record `object` is an object of, whose name reaches the members; `holder`
+    // is the record whose members are written: `r`, or an anonymous struct inside it, whose
+    // members are members of `r` but whose layout starts `base_bits` into it and which is a
+    // message of its own, numbered by `counter`. `hidden`: the anonymous struct is declared
+    // non-public in its owner, so its members are, whatever their own access says.
     const auto emit_fields = [&](auto &&emit, const clang::CXXRecordDecl *r,
-                                 const std::string &object) -> void {
+                                 const clang::CXXRecordDecl *holder, const std::string &object,
+                                 const std::string &counter, std::uint64_t base_bits, bool hidden,
+                                 std::ostringstream &out) -> void {
       r = r->getDefinition();
-      for (const auto &base : r->bases()) {
-        if (state_marker(base.getType()))
-          continue;
-        const auto *br = base.getType()->getAsCXXRecordDecl()->getDefinition();
-        if (!walk.take(base, br))
-          continue;
-        const auto base_name = record_name(br);
-        // Snapshot access: an otherwise valid derived-to-base reference conversion can
-        // ignore base access with the explicit cast syntax.
-        emit(emit, br,
-             snapshot ? "((const " + base_name + "&)" + object + ")"
-                      : "static_cast<const " + base_name + "&>(" + object + ")");
-      }
-      for (const auto *field : r->fields()) {
-        if (!selection.includes(record, *field))
+      holder = holder->getDefinition();
+      const bool anonymous_holder = holder != r;
+      if (!anonymous_holder)
+        for (const auto &base : r->bases()) {
+          if (state_marker(base.getType()))
+            continue;
+          const auto *br = base.getType()->getAsCXXRecordDecl()->getDefinition();
+          if (!walk.take(base, br))
+            continue;
+          // No member of it is selected: nothing is read from it and nothing has to name it.
+          if (!base_selected(&selection, record, br))
+            continue;
+          const auto base_name = record_name(br);
+          if (!result.error.empty())
+            return;
+          // Snapshot access: an otherwise valid derived-to-base reference conversion can
+          // ignore base access with the explicit cast syntax.
+          emit(emit, br, br,
+               snapshot ? "((const " + base_name + "&)" + object + ")"
+                        : "static_cast<const " + base_name + "&>(" + object + ")",
+               counter, 0, false, out);
+        }
+      auto &ast = r->getASTContext();
+      const auto member_bits = [&](const clang::FieldDecl *field) {
+        return base_bits + ast.getASTRecordLayout(holder).getFieldOffset(field->getFieldIndex());
+      };
+      for (const auto *field : holder->fields()) {
+        if (!selection.includes(anonymous_holder ? holder : record, *field))
           continue;
         if (snapshot && field->isUnnamedBitField())
           continue;
         if (selection.plan && selection.plan->reason(*field)) {
           // Left out of the descriptor, but its number stays reserved.
-          fields << "  ++field_number;\n";
+          out << "  ++" << counter << ";\n";
           continue;
         }
         auto access = field->getAccess();
         if (access == clang::AS_none)
-          access = r->isStruct() ? clang::AS_public : clang::AS_private;
+          access = holder->isStruct() ? clang::AS_public : clang::AS_private;
+        if (const auto *anonymous = snapshot ? anonymous_struct_member(field) : nullptr) {
+          // Encoded in place as a message of its own, the way encode_value and Codec::write
+          // would: the budget level and the path step of the field, then the message.
+          const auto id = std::to_string(next_counter++);
+          out << "  {\n    const std::uint32_t anonymous_field_" << id << " = " << counter
+              << "++;\n    if (!budget.enter()) return false;\n"
+              << "    const auto anonymous_saved_" << id << " = budget.path_size;\n"
+              << "    if (!budget.push({EncodeBudget::Selector::field_number, anonymous_field_" << id
+              << "})) { budget.leave(); return false; }\n"
+              << "    bool anonymous_ok_" << id << " = !(budget.max_items > budget.item_cap) && "
+              << "w.begin_message(anonymous_field_" << id << ");\n"
+              << "    if (anonymous_ok_" << id << ") {\n"
+              << "    std::uint32_t field_number_" << id << " = 1;\n    anonymous_ok_" << id
+              << " = [&]() noexcept -> bool {\n";
+          emit(emit, r, anonymous, object, "field_number_" + id, member_bits(field),
+               hidden || access != clang::AS_public, out);
+          if (!result.error.empty())
+            return;
+          out << "      return true;\n    }();\n    anonymous_ok_" << id
+              << " = w.end_message() && anonymous_ok_" << id << ";\n    }\n"
+              << "    budget.pop(anonymous_saved_" << id << ");\n    budget.leave();\n"
+              << "    if (!anonymous_ok_" << id << ") return false;\n  }\n";
+          continue;
+        }
+        if (hidden)
+          access = clang::AS_private;
         const auto name = field->getNameAsString();
         if (field->isBitField() && field->getType().isVolatileQualified()) {
           result.error = "volatile bit-field cannot be captured: " + name;
@@ -2408,19 +2978,17 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
         if (member_union && member_union->isUnion() && !nameable_union(member_union)) {
           // No expression names the type of an unnamed union, and an anonymous one has
           // no member name either: its bytes are read at its offset in the owner.
-          auto &ast = r->getASTContext();
-          fields << "  if (!encode_union(w, field_number++, static_cast<const unsigned char*>("
-                    "static_cast<const void*>(__builtin_addressof(" << object << "))) + "
-                 << ast.getASTRecordLayout(r).getFieldOffset(field->getFieldIndex()) /
-                        ast.getCharWidth()
-                 << ", " << ast.getTypeSizeInChars(field->getType()).getQuantity() << ", "
-                 << string_literal(union_alternatives(member_union))
-                 << ", budget)) return false;\n";
+          out << "  if (!encode_union(w, " << counter
+              << "++, static_cast<const unsigned char*>("
+                 "static_cast<const void*>(__builtin_addressof(" << object << "))) + "
+              << member_bits(field) / ast.getCharWidth()
+              << ", " << ast.getTypeSizeInChars(field->getType()).getQuantity() << ", "
+              << string_literal(union_alternatives(member_union))
+              << ", budget)) return false;\n";
           continue;
         }
         std::string expression = object + "." + name;
         if (snapshot && field->isBitField()) {
-          auto &ast = r->getASTContext();
           const auto width = std::min<std::uint64_t>(field->getBitWidthValue(),
                                                      ast.getTypeSize(field->getType()));
           if (!width || width > 64) {
@@ -2431,6 +2999,10 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
             result.error = "bit-field of an unnamed enumeration cannot be captured: " + name;
             return;
           }
+          if (!bit_field_enumeration_nameable(field->getType())) {
+            result.error = kUnnameableBitFieldEnum + name;
+            return;
+          }
           // The type as C++ spells it: bool, not _Bool; an enumeration through a name the
           // generated code can use.
           clang::PrintingPolicy policy(ast.getLangOpts());
@@ -2438,16 +3010,24 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
           const auto bit_type = field->getType().getCanonicalType().getUnqualifiedType();
           const auto bit_spelling = bit_type.getAsString(policy);
           const auto *bit_enum = llvm::dyn_cast_or_null<clang::EnumDecl>(bit_type->getAsTagDecl());
-          expression = "snapshot_access::bit_field<" +
-                       (bit_enum ? spell(bit_enum, bit_spelling) : bit_spelling) +
+          // An enumeration declared in a record with no plain name is named through that
+          // record's alias.
+          const auto *enum_scope =
+              bit_enum ? llvm::dyn_cast<clang::CXXRecordDecl>(bit_enum->getDeclContext()) : nullptr;
+          const auto enum_name =
+              enum_scope && unnamable_record(enum_scope)
+                  ? record_name(enum_scope) + "::" +
+                        (bit_enum->getIdentifier()
+                             ? bit_enum->getName().str()
+                             : bit_enum->getTypedefNameForAnonDecl()->getName().str())
+                  : bit_enum ? spell(bit_enum, bit_spelling) : bit_spelling;
+          expression = "snapshot_access::bit_field<" + enum_name +
                        ">(__builtin_addressof(" + object + "), " +
-                       std::to_string(ast.getASTRecordLayout(r).getFieldOffset(field->getFieldIndex())) +
+                       std::to_string(member_bits(field)) +
                        ", " + std::to_string(width) + ")";
         } else if (snapshot && field->getType()->isReferenceType()) {
-          auto &ast = r->getASTContext();
           expression = "snapshot_access::reference_address(__builtin_addressof(" + object + "), " +
-                       std::to_string(ast.getASTRecordLayout(r).getFieldOffset(field->getFieldIndex()) /
-                                      ast.getCharWidth()) + ")";
+                       std::to_string(member_bits(field) / ast.getCharWidth()) + ")";
         } else if (access != clang::AS_public) {
           if (!snapshot || field->getType()->isReferenceType()) {
             result.error = "non-public member cannot be automatically serialized: " + name;
@@ -2455,18 +3035,22 @@ render_codec_sources(::tracer::compat::span<const clang::CXXRecordDecl* const> r
           }
           const auto tag = "Tag" + std::to_string(next_tag++);
           // Access is checked on uses of the resulting pointer. The
-          // explicit instantiation itself can name a private member.
+          // explicit instantiation itself can name a private member. A member of an
+          // anonymous struct is named through the record around it.
           source << "namespace snapshot_access {\nstruct " << tag
                  << " { friend constexpr auto member(" << tag << "); };\n"
-                 << "template struct Grant<" << tag << ", &::" << record_spelling(r)
+                 << "template struct Grant<" << tag << ", &"
+                 << (snapshot && (unnamable_record(r) || in_unnameable_specialization(r))
+                         ? record_name(r)
+                         : "::" + record_spelling(r))
                  << "::" << name << ">;\n}\n";
           expression = object + ".*member(snapshot_access::" + tag + "{})";
         }
-        fields << "  if (!encode_value(w, field_number++, " << expression
-               << ", budget)) return false;\n";
+        out << "  if (!encode_value(w, " << counter << "++, " << expression
+            << ", budget)) return false;\n";
       }
     };
-    emit_fields(emit_fields, record, "value");
+    emit_fields(emit_fields, record, record, "value", "field_number", 0, false, fields);
     if (!result.error.empty())
       return result;
     source << "inline bool Codec<" << type_name
@@ -2586,7 +3170,9 @@ CodecSourceResult render_snapshot_member_accessors(
     if (accessor.erased_any) {
       const auto *field = ::tracer::snapshot_members::find(accessor.root_type, accessor.member_name);
       const auto *record = field ? field->getType()->getAsCXXRecordDecl() : nullptr;
-      if (!record || record->getQualifiedNameAsString() != "std::any") {
+      if (!record || record->getQualifiedNameAsString() != "std::any" ||
+          !::tracer::snapshot_members::plain_named(
+              llvm::cast<clang::CXXRecordDecl>(field->getParent()))) {
         result.error = "erased snapshot member is not std::any";
         result.source.clear();
         return result;
@@ -2603,7 +3189,8 @@ CodecSourceResult render_snapshot_member_accessors(
     }
     std::vector<::tracer::snapshot_members::Step> steps;
     if (!::tracer::snapshot_members::resolve(accessor.root_type, accessor.member_name, steps)) {
-      result.error = "followed snapshot field is not a raw pointer or reference member path";
+      result.error = "followed snapshot field is not a raw pointer or reference member path "
+                     "of records that have a name";
       result.source.clear();
       return result;
     }
@@ -2611,6 +3198,12 @@ CodecSourceResult render_snapshot_member_accessors(
     const auto referent = ::tracer::snapshot_members::referent(final_field->getType())
                               .getUnqualifiedType().getCanonicalType();
     const auto *referent_record = ::tracer::snapshot_members::referent_record(final_field->getType());
+    // Generated code spells the record the pointer refers to.
+    if (referent_record && !::tracer::snapshot_members::plain_named(referent_record)) {
+      result.error = "followed snapshot field refers to a record that has no name";
+      result.source.clear();
+      return result;
+    }
     const auto referent_name = referent_record ? "::" + record_spelling(referent_record)
                                                    : referent.getAsString(clang::PrintingPolicy(ast.getLangOpts()));
     // Each hop reads one member through the same private-member grant used by
@@ -2666,6 +3259,10 @@ CodecSourceResult render_payload_codec_source(clang::ASTContext &ast,
   const auto type = payload.getCanonicalType().getAsString();
   if (type.empty()) {
     result.error = "generic payload type has no canonical spelling";
+    return result;
+  }
+  if (access_policy == CodecAccess::snapshot_members && unspellable_payload(payload)) {
+    result.error = kUnnamedRecord;
     return result;
   }
   SchemaLimits limits;
@@ -2904,6 +3501,10 @@ SchemaResult build_payload_schema_impl(clang::ASTContext &ast,
   const auto payload_type = canonical_with_template_arguments(payload);
   if (payload.isNull() || payload_type.empty()) {
     result.error = "generic payload type is empty";
+    return result;
+  }
+  if (access_policy == CodecAccess::snapshot_members && unspellable_payload(payload)) {
+    result.error = kUnnamedRecord;
     return result;
   }
   if (family.cpp_state_type != payload_type) {

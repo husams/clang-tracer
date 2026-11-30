@@ -491,7 +491,8 @@ PreparedSnapshots prepare_snapshot_roots(
           if (!inner) {
             inner = type.getCanonicalType()->getAsCXXRecordDecl();
             inner = inner ? inner->getDefinition() : nullptr;
-            if (inner && (inner->isInStdNamespace() || inner->isUnion() || inner->isDependentType()))
+            if (inner && (inner->isInStdNamespace() || inner->isUnion() || inner->isDependentType() ||
+                          !snapshot_members::plain_named(inner)))
               inner = nullptr;
           }
           if (inner && nesting < limits.nested_depth) {
@@ -528,12 +529,23 @@ PreparedSnapshots prepare_snapshot_roots(
     if (policy_fields != policies.policies.end()) {
       for (const auto &field_name : policy_fields->second) {
         std::vector<snapshot_members::Step> steps;
-        if (!snapshot_members::resolve(root, field_name, steps))
+        if (!snapshot_members::resolve(root, field_name, steps)) {
+          if (snapshot_members::names_unnamed_record(root, field_name))
+            throw std::invalid_argument(
+                "FollowPointers field passes through a record that has no name, which generated "
+                "code cannot spell, or refers to one: " +
+                root->getQualifiedNameAsString() + ": " + field_name);
           throw std::invalid_argument(
               "FollowPointers field must name a non-volatile raw record pointer or reference of " +
               root->getQualifiedNameAsString() + ": " + field_name);
+        }
         const auto field_type = steps.back().field->getType();
         const auto *pointee = snapshot_members::referent_record(field_type);
+        if (pointee && !snapshot_members::plain_named(pointee))
+          throw std::invalid_argument(
+              "FollowPointers field refers to a record that has no name, which generated code "
+              "cannot spell: " +
+              root->getQualifiedNameAsString() + ": " + field_name);
         if (!pointee)
           throw std::invalid_argument("FollowPointers pointee is incomplete in prepare inputs: " +
                                       field_name);
