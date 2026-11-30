@@ -1,5 +1,6 @@
-// Argument records that automatic value capture cannot encode (issue #182), passed beside a
-// record it can encode. The functions count their calls.
+// Argument records that automatic value capture cannot encode (issue #182), passed beside
+// records it can encode, among them the ones whose members have an unnamed struct type (issue
+// #171). The functions count their calls.
 #pragma once
 
 #include <condition_variable>
@@ -36,7 +37,9 @@ struct Nested {
   Middle middle;
 };
 
-// Members declared by the record that has them: nothing else can name their types.
+// Members declared by the record that has them: only the member that declares such a type can
+// name it, and automatic capture reaches it through that member. The values differ so that a
+// snapshot shows each member is read from where it is.
 #ifdef CAPI_SKEW
 #define CAPI_PAD char pad[24] = {};
 #else
@@ -44,7 +47,7 @@ struct Nested {
 #endif
 struct AnonStruct {
   struct {
-    int x = 1;
+    int x = 21;
   } inner;
   int tail = 3;
   CAPI_PAD
@@ -52,7 +55,7 @@ struct AnonStruct {
 struct AnonGroup {
   struct {
     int x = 1;
-  } a, b[2];
+  } a, b[2] = {{2}, {3}};
   int tail = 9;
 };
 

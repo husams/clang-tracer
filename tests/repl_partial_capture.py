@@ -39,8 +39,9 @@ struct R { int w = 2; std::mutex lock; };
 struct Both : L, R { int own = 3; };
 struct Blocked { std::mutex only; };
 struct Text { int id = 1; std::string text; std::mutex m; };
-// Several members left out under one name: three anonymous structs (read directly).
-struct Anons { struct { int a; float b; }; struct { int c; float d; }; struct { int e; float f; }; int g = 9; };
+// Anonymous structs (a GNU extension): each is a message of its own, and a member left out of
+// one is left out of that message only (read directly).
+struct Anons { struct { int a = 1; float b = 2.5f; }; struct { int c = 3; float d = 4.5f; }; struct { int e = 5; std::mutex m; float f = 6.5f; }; int g = 9; };
 // A record that contains itself and has a member left out: partial at every level.
 struct Tree { int v = 1; std::mutex m; std::vector<Tree> kids; };
 // A member left out and a captured one with the same name, in either order.
@@ -320,14 +321,20 @@ CASES = {
              'pc_require(pc_status(t, "result {") == "PARTIAL", "result status " + pc_status(t, "result {")); ',
              ["result (pc::Mutex)", "pc::Mutex::m"], "pc::echo(const pc::Mutex &)"),
 }
-# Only one route can do this one.
+# Anonymous structs are captured, each as a message that holds its own members; the member left
+# out of the third is left out of its message only, and the other members keep their numbers.
 ANONYMOUS = ("f_anons(", 'const auto s = e.argument_snapshot(0); '
              'pc_require(s.field("g").as<int>() == 9, "g"); '
-             'pc_require(s.is_partial() && s.unavailable().size() == 3, "three members left out"); '
-             'for (const auto &item : s.unavailable()) { '
-             'pc_require(item.first.rfind("(anonymous struct #", 0) == 0, item.first); '
-             'pc_left_out(s, item.first.c_str(), "unnamed record type"); } ' + PARTIAL,
-             ["(anonymous struct #1)", "(anonymous struct #2)", "(anonymous struct #3)"],
+             'const auto &first = s.field("__anonymous_struct_0"), &second = s.field("__anonymous_struct_1"), '
+             '&third = s.field("__anonymous_struct_2"); '
+             'pc_require(first.field("a").as<int>() == 1 && first.field("b").as<float>() == 2.5f, "first"); '
+             'pc_require(second.field("c").as<int>() == 3 && second.field("d").as<float>() == 4.5f, "second"); '
+             'pc_require(third.field("e").as<int>() == 5 && third.field("f").as<float>() == 6.5f, "third"); '
+             'pc_require(s.is_partial() && s.unavailable().empty(), "the owner is whole itself"); '
+             f'pc_left_out(third, "m", "{MUTEX_WHY}"); ' + PARTIAL +
+             'pc_require(pc_has(t, "(anonymous struct #0)") && pc_has(t, "(anonymous struct #2)"), "their names"); '
+             'pc_require(!pc_has(t, " at "), "no source location in a name"); ',
+             ["pc::Anons::(anonymous struct #2)::m of type std::mutex"],
              "pc::f_anons(const pc::Anons &)")
 # A private member is plain data: nothing is left out.
 ACCESS = ("f_access(", 'const auto s = e.argument_snapshot(0); '

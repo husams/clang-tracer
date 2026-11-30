@@ -2,7 +2,8 @@
 
 The fixture (tests/fixtures/repl_capture_install.*) is built with the GCC 8.5 g++ the tracer SDK
 ships (the project compiler without one). `use_all` takes every record that capture leaves out
-by name, an `Owner` whose nested type only the class can name, and a `Sibling` they can encode;
+by name, two records whose members have an unnamed struct type, an `Owner` whose nested type only
+the class can name, and a `Sibling` they can encode;
 `use_contained` takes a record the schema accepts and the generated codec cannot spell. Both
 return 1 and count their calls. One "g" byte makes the
 fixture call every function once, so every count below is exact. Each probe is installed once
@@ -10,10 +11,12 @@ and every record is checked on it.
 
 Checked here (what a partial snapshot is has tests/repl_partial_capture.py):
   * a member that is a std::thread, std::condition_variable or std::mutex (also one nested
-    two records deep) or an unnamed struct (also `struct { ... } a, b[2];`, which the prepared
-    adapter keeps in layout) is reported with its reason, on the direct route (--include) and
-    the prepared route (%probe prepare); the sibling is captured whole, the result is 1, each
-    call fires exactly one event, and the target keeps running;
+    two records deep) is reported with its reason, on the direct route (--include) and the
+    prepared route (%probe prepare); the sibling is captured whole, the result is 1, each call
+    fires exactly one event, and the target keeps running;
+  * a member of an unnamed struct type (also `struct { ... } a, b[2];`, which the prepared
+    adapter keeps in layout) is captured whole with its values, as a message named
+    `<owner>::(unnamed struct <member>)` that holds no source location, on both routes (#171);
   * a record with a private nested type is captured whole, the generated code naming the type
     through an alias; a record the schema accepts but whose generated codec does not compile (a
     type in an anonymous namespace) is reported UNSUPPORTED, with the compiler's first error,
@@ -44,29 +47,30 @@ FIXTURES = ("repl_capture_install.hpp", "repl_capture_install.cpp", "repl_captur
 HEADER = "repl_capture_install.hpp"
 NOT_COMPILED = "the generated capture code did not compile"
 
-RECORDS = ("Worker", "Condition", "Lock", "Lock", "Nested", "AnonStruct", "AnonGroup")
+RECORDS = ("Worker", "Condition", "Lock", "Lock", "Nested")
 STANDARD_REASON = "unsupported standard type: "
-UNNAMED_REASON = "unnamed record type cannot be captured automatically"
 # The argument records of use_all in order, and what each snapshot reports on either route:
-# UNSUPPORTED with a detail, PARTIAL or COMPLETE with the members left out ((name, reason, number, the record that
-# declares it)) and the members captured (field number to value). A record whose only member is
-# left out captures nothing and is UNSUPPORTED with the reason of that member.
+# UNSUPPORTED with a detail, PARTIAL or COMPLETE with the members left out ((name, reason, number,
+# the record that declares it)), the scalar members captured (field number to value) and the
+# members that are messages ((field number, their scalar members as (number, value)) in wire
+# order). A record whose only member is left out captures nothing and is UNSUPPORTED with the
+# reason of that member.
 WORKER = ("Worker", "PARTIAL",
           [("worker", STANDARD_REASON + "std::thread", 1, "capi::Worker")], {2: 5})
 CONDITION = ("Condition", "UNSUPPORTED", STANDARD_REASON + "std::condition_variable")
 LOCK = ("Lock", "UNSUPPORTED", STANDARD_REASON + "std::mutex")
 NESTED = ("Nested", "PARTIAL",
-          [("worker", STANDARD_REASON + "std::thread", 1, "capi::Middle")], {1: 1})
-ANON_STRUCT = ("AnonStruct", "PARTIAL", [("inner", UNNAMED_REASON, 1, "capi::AnonStruct")], {2: 3})
+          [("worker", STANDARD_REASON + "std::thread", 1, "capi::Middle")], {1: 1}, [(2, [])])
+# Members whose type only the member that declares it can name: captured, each read from its place.
+ANON_STRUCT = ("AnonStruct", "COMPLETE", [], {2: 3}, [(1, [(1, 21)])])
+ANON_GROUP = ("AnonGroup", "COMPLETE", [], {3: 9},
+              [(1, [(1, 1)]), (2, [(1, 2)]), (2, [(1, 3)])])
+# The names a reader sees for them: the member that declares the type, and no source location.
+UNNAMED_TYPES = {"AnonStruct": "capi::AnonStruct::(unnamed struct inner)",
+                 "AnonGroup": "capi::AnonGroup::(unnamed struct a)"}
 # The record beside them whose nested type is private, and its members (field number to value).
-OWNER = ("Owner", "COMPLETE", [], {2: 6})
-EXPECTED = (
-    WORKER, CONDITION, LOCK, LOCK, NESTED, ANON_STRUCT,
-    ("AnonGroup", "PARTIAL",
-     [("a", UNNAMED_REASON, 1, "capi::AnonGroup"), ("b", UNNAMED_REASON, 2, "capi::AnonGroup")],
-     {3: 9}),
-    OWNER,
-)
+OWNER = ("Owner", "COMPLETE", [], {2: 6}, [(1, [(1, 4)])])
+EXPECTED = (WORKER, CONDITION, LOCK, LOCK, NESTED, ANON_STRUCT, ANON_GROUP, OWNER)
 # Without partial capture, which a failed capture falls back to, a record that has a member left
 # out is not captured at all, on either route.
 WHOLE_RECORD = (
@@ -75,8 +79,6 @@ WHOLE_RECORD = (
     STANDARD_REASON + "std::mutex",
     STANDARD_REASON + "std::mutex",
     STANDARD_REASON + "std::thread",
-    UNNAMED_REASON,
-    UNNAMED_REASON,
 )
 
 # The argument records of use_contained: accepted by the schema; whether the generated code
@@ -198,22 +200,26 @@ def check_record(argument, expected):
     if status == "UNSUPPORTED":
         assert snapshot["detail"] == rest[0], (record, snapshot)
         return
-    omitted, captured = rest
+    omitted, captured, *more = rest
+    messages = more[0] if more else []
     owners = dict(entry.split("=", 1) for entry in snapshot["recordTypes"])
     left_out = [(entry["name"], entry["reason"], entry["number"], owners[entry["recordType"]])
                 for entry in snapshot.get("unavailable", [])]
     assert left_out == omitted, (record, snapshot.get("unavailable"))
     for entry in snapshot.get("unavailable", []):
-        assert entry["cppType"] and (entry["cppType"] == "std::thread" or
-                                     "(unnamed" in entry["cppType"]), entry
-    members = {number: zigzag(value) for number, value in
-               varints(varints(base64.b64decode(snapshot["payload"]))[0][1])
-               if isinstance(value, int)}
+        assert entry["cppType"] == "std::thread", entry
+    fields = varints(varints(base64.b64decode(snapshot["payload"]))[0][1])
+    members = {number: zigzag(value) for number, value in fields if isinstance(value, int)}
     assert members == captured, (record, members)
-    if record == "Owner":
-        # The private nested struct is the record's first member.
-        secret = dict(varints(dict(varints(varints(base64.b64decode(snapshot["payload"]))[0][1]))[1]))
-        assert zigzag(secret[1]) == 4, secret
+    # The members that are messages: a private nested struct, an unnamed struct, an array of them.
+    nested = [(number, [(k, zigzag(v)) for k, v in varints(value)])
+              for number, value in fields if isinstance(value, bytes)]
+    assert nested == messages, (record, nested)
+    if record in UNNAMED_TYPES:
+        # The message is named by the member that declares the type, with no file or line.
+        assert UNNAMED_TYPES[record] in owners.values(), (record, owners)
+        assert not any(" at " in name or ".cpp" in name or ".hpp" in name
+                       for name in owners.values()), owners
 
 
 def check_unsupported(session, route, probe, counts):
@@ -257,7 +263,8 @@ def check_direct(session, root, compiler):
 
 
 def check_prepared(session, root, compiler):
-    """use_all from a prepared package: the adapter keeps the unnamed structs in layout."""
+    """use_all from a prepared package: the adapter keeps the unnamed structs in layout, and
+    capture reaches them through the members that declare them."""
     route = Prepared(session, root, compiler)
     probe = route.install(ALL_SELECTOR)
     check_unsupported(session, "prepared", probe, run_passes(session.target))
@@ -317,11 +324,13 @@ def check_forced_failure(repl, server, agent, executable, stack, root, compiler)
     counts = run_passes(session.target)
     for event in session.events(invocation, "POST", PASSES, "forced_invocation"):
         check_event(event, 1)
-        *records, owner, sibling = event["arguments"]
+        *records, anon_struct, anon_group, owner, sibling = event["arguments"]
+        assert len(records) == len(RECORDS), event
         for argument, record, detail in zip(records, RECORDS, WHOLE_RECORD):
             assert argument["snapshot"]["status"] == "UNSUPPORTED", argument
             assert argument["snapshot"]["detail"] == detail, argument
-        for argument in (owner, sibling):
+        # What the schema takes has no codec that compiles, like the owner and the sibling.
+        for argument in (anon_struct, anon_group, owner, sibling):
             snapshot = argument["snapshot"]
             assert snapshot["status"] == "UNSUPPORTED", snapshot
             # The first error of the failed attempt is part of the detail.
