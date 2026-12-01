@@ -201,6 +201,8 @@ EditorCompletions complete_command(string_view input, string_view after) {
     if (positional != usage.npos) {
       argument = string_view(usage).substr(positional);
       argument = argument.substr(0, argument.find_first_of(" \t\r\n"));
+      if (argument.size() > 2 && argument.front() == '[' && argument.back() == ']')
+        argument = argument.substr(1, argument.size() - 2);
     }
   }
 

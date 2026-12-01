@@ -6,14 +6,17 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <unistd.h>
 
 #include "completion.hpp"
 #include "editor.hpp"
+#include "external_editor.hpp"
 #include "controller.hpp"
 #include "help.hpp"
 #include "interpreter.hpp"
@@ -229,6 +232,20 @@ int main(int argc, char **argv) {
       controller.select_process(process, choose);
     }
     bool failed = false;
+    std::vector<std::istringstream> scripts;
+    const auto read_script = [&]() -> std::optional<std::string> {
+      std::string line;
+      if (std::getline(scripts.back(), line)) {
+        std::cout << controller.prompt() << line << '\n';
+        return line;
+      }
+      return {};
+    };
+    const auto read_part = [&](const std::string &prompt) {
+      if (!scripts.empty()) return read_script();
+      if (startup.is_open()) return read_startup();
+      return input.read(prompt);
+    };
     while (true) {
       // tracer.inject() can execute inside a JIT cell. Import after the cell
       // returns so the live interpreter is never re-entered.
@@ -252,6 +269,10 @@ int main(int argc, char **argv) {
         }
       }
       auto line = [&]() -> std::optional<std::string> {
+        while (!scripts.empty()) {
+          if (auto command = read_script()) return command;
+          scripts.pop_back();
+        }
         if (startup.is_open()) {
           if (auto command = read_startup()) return command;
           startup.close();
@@ -276,10 +297,10 @@ int main(int argc, char **argv) {
           }
           continue;
         }
-        if (!input.terminal() || startup.is_open()) {
+        if (!input.terminal() || startup.is_open() || !scripts.empty()) {
           auto marker = tr::command_continuation(*line);
           while (marker != std::string_view::npos) {
-            const auto part = startup.is_open() ? read_startup() : input.read(controller.prompt());
+            const auto part = read_part(controller.prompt());
             if (!part)
               throw std::invalid_argument("incomplete REPL command continuation");
             marker = tr::command_continuation(*part);
@@ -362,6 +383,17 @@ int main(int argc, char **argv) {
         } else if (command.kind == tr::CommandKind::cpp_reset) {
           cpp.reset();
           std::cout << "C++ analysis reset; tracing sessions retained\n";
+        } else if (command.kind == tr::CommandKind::edit) {
+          tr::EditedFile file(command.arguments.empty() ? "" : command.arguments.front());
+          file.edit();
+          auto source = file.source();
+          if (file.script()) {
+            scripts.emplace_back(std::move(source));
+          } else if (source.find_first_not_of(" \t\r\n") != std::string::npos &&
+                     !cpp.evaluate(source)) {
+            failed = true;
+            if (stop_on_error) break;
+          }
         } else if (command.kind == tr::CommandKind::cpp_load) {
           if (!cpp.evaluate(tr::read_source(command.arguments.at(0)))) {
             failed = true;
@@ -374,7 +406,7 @@ int main(int argc, char **argv) {
               << "Enter interceptor C++; .end finishes, .cancel discards.\n";
           std::string source;
           bool save = false;
-          while (const auto part = input.read("interceptor> ")) {
+          while (const auto part = read_part("interceptor> ")) {
             if (*part == ".cancel") {
               break;
             }

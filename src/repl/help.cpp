@@ -310,6 +310,11 @@ const CommandTopic commands[] = {
      "Record framed Protobuf by default. With --sqlite, create or append to a SQLite recording and save available prepared C++ types for replay. Use --callback-errors exclude or only to select callback outcomes.",
      "%record capture.db --sqlite --name account.adjusted --callback-errors only --count 12"},
 
+    {"edit", "%edit [FILE]", "Open $EDITOR and load the saved file into this session. "
+     "C++ source files are compiled; .repl files execute commands and C++ input. "
+     "Without FILE, create a random .cpp file under $TMP (or the system temporary directory) "
+     "and delete it after loading, including on failure. Named files are preserved. "
+     "Use a waiting editor command such as code --wait for GUI editors.", "%edit setup.repl"},
     {"cpp", "", "Load C++, configure the local compiler, or generate mappings for captured values."},
     {"cpp load", "%cpp load FILE", "Evaluate a local C++ source file in the current interpreter."},
     {"cpp reset", "%cpp reset", "Clear C++ variables, declarations, and background range handles. Tracing sessions stay attached."},

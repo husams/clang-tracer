@@ -32,6 +32,17 @@ int main() {
   require(parse_command("%live recover").kind == CommandKind::live_recover);
   bad("%live recover 0");
   require(parse_command("%attach 12345").kind == CommandKind::attach);
+  require(parse_command("%edit").kind == CommandKind::edit);
+  require(parse_command("%edit").arguments.empty());
+  require(parse_command("%edit 'my snippet.cpp'").arguments == std::vector<std::string>{"my snippet.cpp"});
+  require(parse_command("%edit setup.repl").arguments == std::vector<std::string>{"setup.repl"});
+  bad("%edit first.cpp second.cpp");
+  bad("%edit --unknown");
+  bad("%edit ''");
+  bad("%edit 'unterminated.cpp");
+  bad("%edit %quit");
+  require(parse_command("%edit '--named.cpp'").arguments.front() == "--named.cpp");
+  require(parse_command("%edit \\\n 'continued file.cpp'").arguments.front() == "continued file.cpp");
   const auto launch = parse_command(
       "%launch ./app --arg \"--first\" --arg \"\" --env VAR=1 --env \"VAR=two words\" --timeout 5");
   require(launch.kind == CommandKind::launch && launch.arguments.at(0) == "./app" &&

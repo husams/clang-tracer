@@ -97,6 +97,7 @@ enum class CommandKind {
   collect,
   record,
   cpp_load,
+  edit,
   cpp_reset,
   cpp_import,
   cpp_generate,
