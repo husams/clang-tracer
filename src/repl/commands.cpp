@@ -143,6 +143,7 @@ const std::map<std::string, K> kinds = {{"server start", K::server_start},
                                         {"collect", K::collect},
                                         {"record", K::record},
                                         {"cpp load", K::cpp_load},
+                                        {"edit", K::edit},
                                         {"cpp reset", K::cpp_reset},
                                         {"cpp import", K::cpp_import},
                                         {"cpp generate", K::cpp_generate},
@@ -365,6 +366,25 @@ Command parse_command(std::string input) {
   TracerCommandsParser parser(&tokens);
   parser.removeErrorListeners();
   parser.addErrorListener(&errors);
+  // This local frontend directive takes an optional filename. Reuse the
+  // grammar's value rule so quoted filenames have the usual command syntax.
+  if (tokens.LT(1)->getText() == "%" && tokens.LT(2)->getText() == "edit") {
+    tokens.consume();
+    tokens.consume();
+    Command command;
+    command.kind = K::edit;
+    if (tokens.LA(1) != antlr4::Token::EOF) {
+      if (tokens.LT(1)->getText().rfind("--", 0) == 0)
+        throw std::invalid_argument("%edit accepts only an optional filename");
+      command.arguments.push_back(decode(parser.value()->getText()));
+      if (command.arguments.front().empty())
+        throw std::invalid_argument("%edit filename cannot be empty");
+    }
+    if (!errors.message.empty()) throw std::invalid_argument(errors.message);
+    if (tokens.LA(1) != antlr4::Token::EOF)
+      throw std::invalid_argument("%edit accepts only an optional filename");
+    return command;
+  }
   auto *tree = parser.line();
   if (!errors.message.empty()) {
     throw std::invalid_argument(errors.message);

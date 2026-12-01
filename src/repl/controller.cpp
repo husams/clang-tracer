@@ -3916,6 +3916,7 @@ public:
     return true;
   case K::help:
   case K::cpp_load:
+  case K::edit:
   case K::cpp_reset:
   case K::cpp_import:
   case K::cpp_options:

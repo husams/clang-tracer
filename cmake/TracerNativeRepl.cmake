@@ -201,7 +201,7 @@ function(tracer_add_native_repl)
       "-Wl,--push-state,--no-as-needed" rt pthread dl "-Wl,--pop-state")
   endif()
   set_target_properties(clang-tracer-repl-check PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
-  add_executable(clang-tracer-repl "${_repl}/main.cpp" "${_repl}/interpreter.cpp" "${_repl}/completion.cpp" "${_repl}/record_mappings.cpp" "${_repl}/check_process.cpp" "${_repl}/check_session.cpp" "${_repl}/shell.cpp" "${_repl}/compiler_profile.cpp" "${_repl}/mapping_cache.cpp")
+  add_executable(clang-tracer-repl "${_repl}/main.cpp" "${_repl}/interpreter.cpp" "${_repl}/completion.cpp" "${_repl}/record_mappings.cpp" "${_repl}/check_process.cpp" "${_repl}/check_session.cpp" "${_repl}/shell.cpp" "${_repl}/external_editor.cpp" "${_repl}/compiler_profile.cpp" "${_repl}/mapping_cache.cpp")
   target_sources(clang-tracer-repl PRIVATE "${_repl}/help.cpp" "${_repl}/syntax.cpp" "${_repl}/plugins.cpp"
     "${_repl}/plugin_package.cpp"
     "${_src}/native_plugins.cpp"
@@ -238,6 +238,12 @@ function(tracer_add_native_repl)
   install(FILES "${tracer_antlr_SOURCE_DIR}/LICENSE.txt" DESTINATION "${CMAKE_INSTALL_DOCDIR}/licenses" RENAME antlr4.txt COMPONENT Runtime)
   install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/LLVM.txt" DESTINATION "${CMAKE_INSTALL_DOCDIR}/licenses" COMPONENT Runtime)
   if(BUILD_TESTING)
+    add_executable(repl-external-editor-tests tests/repl_external_editor.cpp "${_repl}/external_editor.cpp")
+    target_include_directories(repl-external-editor-tests PRIVATE "${_repl}")
+    if(NOT TRACER_REPL_FILESYSTEM_LINKS)
+      target_link_libraries(repl-external-editor-tests PRIVATE stdc++fs)
+    endif()
+    add_test(NAME native_repl_external_editor COMMAND repl-external-editor-tests)
     add_executable(repl-range-tests tests/repl_ranges.cpp)
     target_include_directories(repl-range-tests PRIVATE "${_repl}")
     add_test(NAME native_repl_ranges COMMAND repl-range-tests)
@@ -285,6 +291,10 @@ function(tracer_add_native_repl)
     add_test(NAME native_repl_cpp COMMAND repl-cpp-tests)
     set_tests_properties(native_repl_cpp PROPERTIES TIMEOUT 60)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME native_repl_edit
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/repl_edit.py"
+        $<TARGET_FILE:clang-tracer-repl>)
+    set_tests_properties(native_repl_edit PROPERTIES TIMEOUT 120)
     add_test(NAME native_repl_temporary_vectors
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/repl_temporary_vectors.py"
         $<TARGET_FILE:clang-tracer-repl>)

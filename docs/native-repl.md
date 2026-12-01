@@ -3206,6 +3206,25 @@ comment in the multiline editor. Ctrl+C discards the entire pending input;
 earlier variables and tracing sessions remain available. Ctrl+J always inserts
 a newline; `%cpp load FILE` submits a multiline source file.
 
+Use `%edit [FILE]` to open the editor configured by `$EDITOR`, wait for it to
+close, and load the saved contents into the current session. For example,
+set `EDITOR='code --wait'` or `EDITOR=vim` before starting the REPL.
+
+```text
+%edit
+%edit "my snippet.cpp"
+%edit setup.repl
+```
+
+C++ files (`.cpp`, `.cc`, `.cxx`, `.c++`, `.C`, `.cp`, `.CPP`) are compiled as one input;
+their declarations remain available to subsequent input. A `.repl` file runs
+the same C++ input and percent commands as stdin, including command continuations
+and nested `%edit` commands. `--fail-fast` applies to edited input too.
+Without a filename, the REPL creates a unique `.cpp` file in `$TMP`, falling
+back to the system temporary directory, and deletes it after compilation or
+failure. Explicitly named files, including newly created ones, are preserved.
+An empty file does nothing; a nonzero editor exit status prevents loading.
+
 End a `%` command line with `\` between arguments to continue on the next
 line. The final line submits the command. The same syntax works in piped input
 and `--startup` files.
